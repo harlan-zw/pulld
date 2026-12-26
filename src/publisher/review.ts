@@ -205,6 +205,7 @@ export async function publishPostReview(
   })
   // The mark can be dismissed like a finding, so look for it in everything that arrived.
   const isPartial = Boolean(options.partial) || isPartialReview(proposal.findings)
+  const unread = [...(options.unreadFiles ?? []), ...(options.facts?.alreadyMerged?.files ?? [])]
   const settle = (before: readonly StoredProblem[], raised: readonly ReviewFindingProposal[]) => settleProblems({
     before,
     raised,
@@ -212,7 +213,7 @@ export async function publishPostReview(
     ...(options.outdatedReviewer ? { isOutdated: true } : {}),
     partial: isPartial,
     dismissed,
-    ...(options.unreadFiles ? { unread: options.unreadFiles } : {}),
+    ...(unread.length > 0 ? { unread } : {}),
     ...(options.headSha ? { headSha: options.headSha } : {}),
     reviewedSha: extractReviewedSha(String(existingOverview?.body ?? '')),
   })

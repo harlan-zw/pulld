@@ -1,7 +1,9 @@
 import type { Scenario } from './fixtures/pull-request.ts'
 import { describe, expect, it } from 'vitest'
+import { createSafeOutputsPublisher } from '../src/publisher.ts'
+import { readReviewResult, renderCanonicalReviewComment } from '../src/review-format.ts'
 import { createHistory } from './fixtures/history.ts'
-import { reviewed, reviewPullRequest, TWO_PASSES } from './fixtures/pull-request.ts'
+import { finding, reviewed, reviewPullRequest, TWO_PASSES } from './fixtures/pull-request.ts'
 
 const file = (name: string, version = 1) => `export const ${name} = ${version}\n`
 const start = { 'src/a.ts': file('a'), 'src/b.ts': file('b'), 'src/c.ts': file('c'), 'src/old.ts': `${file('old')}${file('name')}` }
@@ -124,6 +126,109 @@ describe('files that are already on the default branch', () => {
     history.commit({ 'src/b.ts': file('b', 2) })
     const headSha = history.merge('main')
     expect(read((await review({ ...history, headSha })).sent[0]?.patch)).toEqual(['src/a.ts', 'src/b.ts', 'src/moved.ts', 'src/new.ts'])
+  })
+
+  it.each([
+    ['reverted', file('a')],
+    ['fixed', file('a', 3)],
+  ])('are read when `main` has since %s the file', async (_, newer) => {
+    const history = mainMovesOn()
+    history.commit({ 'src/b.ts': file('b', 2) })
+    const headSha = history.merge('main')
+    history.git('checkout', '--quiet', 'main')
+    const defaultSha = history.commit({ 'src/a.ts': newer })
+    history.git('checkout', '--quiet', 'change')
+    const seen = await review({ ...history, headSha, defaultSha })
+    expect(read(seen.sent[0]?.patch)).toEqual(['src/a.ts', 'src/b.ts'])
+    expect(seen.sent[0]?.context.alreadyMerged).toEqual({ branch: 'main', files: ['src/moved.ts', 'src/new.ts'], count: 2 })
+  })
+
+  it('stay in the patch when an earlier open problem names them', async () => {
+    const history = mainMovesOn()
+    const firstHead = history.merge('main')
+    const first = await review({ ...history, headSha: firstHead }, {
+      jobs: [reviewed([finding('Login check is skipped')])],
+      claim: { asksEarlier: true },
+    })
+    const [blocker] = readReviewResult(first.comment)!.problems
+    expect(blocker?.path).toBe('src/a.ts')
+
+    // Push 2 adds one own file: `src/a.ts` still has an open blocker so it stays in the patch.
+    const secondHead = history.commit({ 'src/b.ts': file('b', 2) })
+    const second = await review({ ...history, headSha: secondHead }, {
+      earlier: { commit: firstHead, blocks: true },
+      edit: () => first.comment,
+      jobs: [reviewed([], { priorChecks: [{ id: blocker!.id, answer: 'still there', line: 1 }] })],
+      claim: { asksEarlier: true },
+    })
+    expect(read(second.sent[0]?.patch)).toEqual(['src/a.ts', 'src/b.ts'])
+    expect(second.sent[0]?.context.alreadyMerged).toEqual({ branch: 'main', files: ['src/moved.ts', 'src/new.ts'], count: 2 })
+    expect(second).toMatchObject({ labels: ['pulld:blocked'], outputs: expect.objectContaining({ 'review-verdict': 'blocked', 'blocking-count': '1' }) })
+  })
+
+  it('still read all merged files in a release-only pull request even when one has an open problem', async () => {
+    const history = mainMovesOn()
+    const firstHead = history.merge('main')
+    const first = await review({ ...history, headSha: firstHead }, {
+      jobs: [reviewed([finding('Login check is skipped')])],
+      claim: { asksEarlier: true },
+    })
+    const second = await review({ ...history, headSha: firstHead }, {
+      earlier: { commit: firstHead, blocks: true },
+      edit: () => first.comment,
+      askedBy: 'button',
+      jobs: [reviewed([])],
+      claim: { asksEarlier: true },
+    })
+    expect(read(second.sent[0]?.patch)).toEqual(['src/a.ts', 'src/moved.ts', 'src/new.ts'])
+    expect(second.sent[0]?.context).not.toHaveProperty('alreadyMerged')
+  })
+
+  it('never close an open problem in a file left out as already merged', async () => {
+    const blocker = finding('Login check is skipped')
+    const before = renderCanonicalReviewComment({
+      repository: 'acme/app',
+      prNumber: 7,
+      headSha: 'a'.repeat(40),
+      baseRef: 'feat/parent',
+      findings: [blocker],
+    })
+    const [stored] = readReviewResult(before)!.problems
+    let postedBody = ''
+    const publisher = createSafeOutputsPublisher({
+      repository: 'acme/app',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test',
+      headSha: 'b'.repeat(40),
+      facts: { files: 2, alreadyMerged: { branch: 'main', files: ['src/a.ts'] } },
+      fetch: async (input, init) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        if (url.endsWith('/graphql'))
+          return Response.json({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } })
+        if (method === 'GET' && url.includes('/issues/7/comments'))
+          return Response.json([{ id: 10, body: before, user: { login: 'github-actions[bot]', type: 'Bot' } }])
+        if (method === 'PATCH' && url.includes('/issues/comments/10')) {
+          postedBody = String(JSON.parse(String(init?.body)).body)
+          return Response.json({ id: 10, html_url: 'https://github.com/acme/app/pull/7#issuecomment-10' })
+        }
+        return Response.json({})
+      },
+    })
+    const res = await publisher.publish({
+      type: 'post_review',
+      prNumber: 7,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+      priorChecks: [{ id: stored!.id, answer: 'gone' }],
+    })
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok' && res.value.type === 'post_review')
+      expect(res.value).toMatchObject({ verdict: 'blocked', blockingCount: 1 })
+    expect(postedBody).toContain('We could not tell if this is fixed.')
+    expect(postedBody).not.toContain('Built files are not read.')
   })
 })
 
