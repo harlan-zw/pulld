@@ -15,8 +15,10 @@ export interface ReviewRequest {
   signal: AbortSignal
 }
 
-/** `limitConfirmed` means that the AI provider itself reported the limit. Other failures can use the same words. */
-export type ReviewFailure = TaskFailure & { limitConfirmed?: true }
+export type ReviewFailure = TaskFailure & {
+  /** This machine was not ready, so no review started. That is never the fault of one pull request. */
+  beforeStart?: true
+}
 
 /** The two steps that this loop does not own. A failed post never repeats the review. */
 export interface WatchSteps {
@@ -185,13 +187,15 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       return stopAll(entry, now, { kind: 'limit', reason, until: resetsAt + RESET_MARGIN_MS })
     if (failure._tag === 'Capacity' && failure.limitConfirmed)
       return stopAll(entry, now, { kind: 'limitWithoutReset', reason, until: now + LIMIT_WITHOUT_RESET_MS })
+    if (failure.beforeStart)
+      return stopAll(entry, now, { kind: 'login', reason, until: now + LOGIN_RETRY_MS })
     if (failure._tag === 'Authorization') {
       const { at = now, isCause = false } = entry.lostLogin ?? {}
       entry.lostLogin = { at: now, isCause: isCause || (state.workedAt ?? 0) > at }
       if (!entry.lostLogin.isCause)
         return stopAll(entry, now, { kind: 'login', reason, until: now + LOGIN_RETRY_MS })
     }
-    if (failure._tag === 'ContentPolicy' || entry.attempts >= MAX_ATTEMPTS)
+    if (failure._tag === 'ContentPolicy' || failure.outOfTime || entry.attempts >= MAX_ATTEMPTS)
       move(entry, { _tag: 'NotReviewed', cause: failure._tag === 'ContentPolicy' ? 'refused' : 'failed', at: now, reason: failure.message })
     else
       move(entry, { _tag: 'Retrying', reason: failure.message, retryAt: now + RETRY_MS[entry.attempts - 1]! })
