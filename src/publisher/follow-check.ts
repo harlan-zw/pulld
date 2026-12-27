@@ -64,7 +64,7 @@ export async function followOpenProblems({ github, graphql, appAuth, repoPath, o
     return app._tag === 'Ok' ? `${app.value.slug.replace(/\[bot\]$/i, '')}[bot]` : undefined
   }
   const autoMerge = await stopOwnAutoMerge({ github, repoPath, prNumber, headSha, readOwnLogin })
-  const ending = endReview({ reviewer: 'was not needed', needsPerson: true }, { openBlocker, hasCheck: true, autoMerge })
+  const ending = endReview({ reviewer: 'was not needed', needsPerson: true }, { openBlocker, autoMerge })
   const written = await github.request('check', `${repoPath}/check-runs/${check.id}`, {
     method: 'PATCH',
     body: {

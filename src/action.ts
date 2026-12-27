@@ -3120,7 +3120,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const shown = readReviewResult(earlierComment)
     const pull: PullRequestFacts = {
       openBlocker: hasEarlierBlocker(),
-      hasCheck: checkRunId !== undefined,
       autoMerge: 'nobody',
       atLimit: {
         // A run that stopped halfway keeps the earlier result inside its own.
@@ -3380,7 +3379,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         because,
         ...(skip._tag === 'Skip' ? { reason: skip.reason } : {}),
         openBlocker,
-        hasCheck: derivedAppAuth !== undefined,
         repository: options.repository,
         headSha: options.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -4176,6 +4174,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ? readPause(isPlainObject(registerJson) && typeof registerJson.pauseReason === 'string' ? registerJson.pauseReason : undefined)
     : undefined
   const offlineWaitSec = options.waitForDaemonSec ?? 30
+  const pausedSchedule = trigger === 'schedule' && trustTier === 'trusted' && pause?.why === 'paused' && options.queueWaitSec === undefined
   // A slot can open at any moment. A pause lasts, so a longer wait only keeps the runner busy.
   const waitsForSlot = daemonOnlineAtQueue && !pause
   const effectiveClaimWaitSec = (daemonOnlineAtQueue ? options.queueWaitSec : undefined)
@@ -5051,11 +5050,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
 
-    const stopWaiting = () => {
+    const stopWaiting = (reason = 'No daemon claimed job within wait timeout.') => {
       if (claimed || finished)
         return
       neutralOffline = true
-      sendFrame({ _tag: 'ClientCancel', jobId: effectiveJobId, reason: 'No daemon claimed job within wait timeout.' })
+      sendFrame({ _tag: 'ClientCancel', jobId: effectiveJobId, reason })
       finish(ok(undefined))
     }
     const verifyQueuedReview = async (check = checkQueuedReview) => {
@@ -5177,6 +5176,10 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         }
         else if (frame._tag === 'RelayReplayDone') {
           reconnects = 0
+          if (pausedSchedule && frame.state === 'queued' && frame.jobId === effectiveJobId) {
+            eventQueue = eventQueue.then(() => stopWaiting('All workers for this schedule are paused.'))
+            return
+          }
           if (frame.lastSeq > lastSeq)
             lastSeq = frame.lastSeq
           if (frame.toolsBound === true && !socketToolsBound) {
@@ -5255,6 +5258,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     return failReview({ why: 'unreachable', cause: 'The connection to the review was lost.' }, streamResult.error)
 
   if (neutralOffline) {
+    if (pausedSchedule)
+      return endWithoutAnswer({ why: 'paused' }, 'All workers for this schedule are paused.', { jobId: effectiveJobId, verifyRounds })
     if (!daemonOnlineAtQueue && relayIncompatibleWorkers > 0) {
       const incompatibleMessage = redactSecrets(
         `Connected worker(s) (${relayIncompatibleWorkers}) cannot run ${trustTier} jobs for backend "${effectiveAgent}"${effectiveModel ? ` (model "${effectiveModel}")` : ''}; no compatible worker claimed the job within ${offlineWaitSec}s.`,

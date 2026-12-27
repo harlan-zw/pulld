@@ -1589,7 +1589,6 @@ export async function preparePlane1WebhookJob(options: {
         because: onlyDocs ? 'only docs' : 'the author asked',
         ...(skip?._tag === 'Skip' ? { reason: skip.reason } : {}),
         openBlocker,
-        hasCheck: true,
         repository: options.event.repo,
         headSha: verifiedPr.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -2855,7 +2854,7 @@ export async function publishWebhookJobOutputs(options: {
             hasSmallerProblem: shown?.hasSmallerProblem,
           }
         : { reviewer: 'gave no answer', stop: options.status === 'cancelled' ? { why: 'cancelled' } : { why: 'failed' } }
-    const pull: PullRequestFacts = { openBlocker, hasCheck: true, autoMerge: 'nobody' }
+    const pull: PullRequestFacts = { openBlocker, autoMerge: 'nobody' }
     const ending = endReview(facts, pull)
     const { prNumber } = options.record
     if (allowsAutoMerge(ending) || revisionMovedDuringPublish || prNumber === undefined || !expectsReview)

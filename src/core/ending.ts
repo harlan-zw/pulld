@@ -78,8 +78,6 @@ export type ReviewerFacts
 export interface PullRequestFacts {
   /** An earlier review found a problem that blocks the merge, and nobody cleared it. */
   openBlocker: boolean
-  /** Our own check is on GitHub. Without a GitHub App there is none, and the job is all that GitHub shows. */
-  hasCheck: boolean
   autoMerge: AutoMergeOwner
   /** After a plan limit, each of these holds the merge. */
   atLimit?: { isPartial: boolean, isHistoryUnread: boolean, isPolicyUnread: boolean, requiresReview: boolean } | undefined
@@ -184,9 +182,9 @@ function endStopped(stop: Stop, pull: PullRequestFacts): ReviewEnding {
     is: 'not reviewed',
     stop,
     ...shown,
-    ...(stop.why === 'failed' || (stop.why === 'unreachable' && stop.isRetried) ? { check: 'red' } : {}),
-    // GitHub Actions has no grey job. Without a check beside it, only a red one says that nobody reviewed the change.
-    ...(stop.why === 'failed' || stop.why === 'unreachable' || (OWES_REVIEW.has(stop.why) && !pull.hasCheck) ? { job: 'red' } : {}),
+    // Either the workflow job or the App check can be the required check.
+    ...(OWES_REVIEW.has(stop.why) || stop.why === 'failed' ? { check: 'red', job: 'red' } : {}),
+    ...(stop.why === 'unreachable' ? { job: 'red', ...(stop.isRetried ? { check: 'red' } : {}) } : {}),
     ...(hold === 'partial_review' ? { label: 'pulld:needs-review' } : {}),
     mayMerge: false,
   }

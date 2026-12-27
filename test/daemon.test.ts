@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { requestControl } from '../src/control.ts'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
+import { createCodexDriver } from '../src/drivers/codex.ts'
 import { createRefusals, readRefusal, refuseOpenCode } from '../src/job-refusal.ts'
 import { DEFAULT_DAEMON_PROFILE, definePulldPlugin } from '../src/profile.ts'
 import { err, ok } from '../src/types.ts'
@@ -99,6 +100,75 @@ function makeJob(overrides: Partial<JobSpec> = {}): JobSpec {
 }
 
 describe('startPulldDaemon', () => {
+  it.each(['login', 'key', 'busy fallback'] as const)('reserves Codex capacity before claiming simultaneous reviews with a %s', async (auth) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-admission-'))
+    const ws = new MockWebSocket('ws://localhost')
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let limited = false
+    const driver = (id: 'codex' | 'claude'): AgentDriver => ({
+      ...(id === 'codex' ? createCodexDriver({ env: auth === 'key' ? { CODEX_API_KEY: 'test' } : {} }) : {}),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      id,
+      probe: async () => ({ kind: id, id, ready: true }),
+      run: async () => {
+        if (id === 'claude' && auth === 'busy fallback') {
+          limited = true
+          return err({ _tag: 'Capacity', message: 'Claude reached its plan limit.', limitConfirmed: true })
+        }
+        await gate
+        return ok({ finalText: '', proposals: [] })
+      },
+    })
+    const handle = startPulldDaemon({
+      controlSocketPath: join(dir, 'control.sock'),
+      relayUrl: 'https://relay.example.com',
+      token: 'test',
+      profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 4, driverOrder: ['codex', 'claude'], lanes: { review: { maxConcurrency: 4 } } },
+      drivers: [driver('codex'), driver('claude')],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    const assign = (id: string, backend: JobSpec['backend']) => ws.receiveFromRelay({
+      _tag: 'JobAssign',
+      job: makeJob({ id, backend, allowedOutputs: ['post_review'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+    })
+    const claimed = () => ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.event.type === 'job.claimed' ? [[f.jobId, f.event.backend]] : [])
+    try {
+      await handle.controlReady
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      assign('first', 'auto')
+      assign('second', 'auto')
+      if (auth === 'busy fallback') {
+        await waitFor(() => limited)
+        release()
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'second' && f.event.type === 'job.completed'))
+        expect(claimed()).toEqual([['first', 'codex'], ['second', 'claude'], ['second', 'codex']])
+        return
+      }
+      assign('pinned', 'codex')
+      await waitFor(() => claimed().length + ws.sentFrames.filter(f => f._tag === 'DaemonJobRejected').length === 3)
+      if (auth === 'login') {
+        expect(claimed()).toEqual([['first', 'codex'], ['second', 'claude']])
+        expect(ws.sentFrames).toContainEqual({ _tag: 'DaemonJobRejected', jobId: 'pinned', reason: 'at_capacity', lane: 'review', jobOnly: true })
+      }
+      else {
+        expect(claimed()).toEqual([['first', 'codex'], ['second', 'codex'], ['pinned', 'codex']])
+      }
+      release()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'first' && f.event.type === 'job.completed'))
+      assign('next', 'codex')
+      await waitFor(() => claimed().some(([id]) => id === 'next'))
+    }
+    finally {
+      release()
+      await handle.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('replays whole review runs across repositories without limiting dispatch', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-budget-'))
     const socket = join(dir, 'control.sock')

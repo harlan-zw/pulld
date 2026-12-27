@@ -186,6 +186,14 @@ describe('when every machine is paused', () => {
   })
 })
 
+it.each([true, false])('fails an unclaimed review even when the app can post a separate check (withoutApp=%s)', async (withoutApp) => {
+  const seen = await reviewPullRequest({ withoutApp, jobs: ['busy'] })
+  expect(seen.jobFails).toBe(true)
+  if (!withoutApp)
+    expect(seen.check).toBe('failure')
+  expect(seen.outputs).toMatchObject({ 'review-reason': 'daemon_busy', 'review-retryable': 'true' })
+})
+
 describe('a job without a GitHub App', () => {
   it('says beside a green result that a plan limit stopped the review', async () => {
     vi.stubEnv('GITHUB_ACTIONS', 'true')

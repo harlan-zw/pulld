@@ -74,17 +74,17 @@ export function changesOnlyDocs(files: readonly PullRequestFile[], floor: Pick<M
 }
 
 /** Says on the pull request that nobody reviewed this commit. The ending tells if that holds the merge. */
-export async function publishSkip({ github, repoPath, overviewId, readOwnLogin, reason, because, openBlocker, hasCheck, ...comment }: WorkingReviewComment & Pick<WorkingStatus, 'reason'> & {
+export async function publishSkip({ github, repoPath, overviewId, readOwnLogin, reason, because, openBlocker, ...comment }: WorkingReviewComment & Pick<WorkingStatus, 'reason'> & {
   github: Pick<GitHubRestHelper, 'request'>
   repoPath: string
   /** Our comment, when there is one. */
   overviewId: number | undefined
   readOwnLogin: () => Promise<string | undefined>
   because: EndedAs<'skipped'>['because']
-} & Pick<PullRequestFacts, 'openBlocker' | 'hasCheck'>): Promise<Result<{ ending: ReviewEnding, title: string, summary: string }>> {
+} & Pick<PullRequestFacts, 'openBlocker'>): Promise<Result<{ ending: ReviewEnding, title: string, summary: string }>> {
   const { prNumber, previousReview, repository, headSha, runUrl } = comment
   const autoMerge = await stopOwnAutoMerge({ github, repoPath, prNumber, headSha, readOwnLogin })
-  const ending = endReview({ reviewer: 'was not asked', because }, { openBlocker, hasCheck, autoMerge })
+  const ending = endReview({ reviewer: 'was not asked', because }, { openBlocker, autoMerge })
   const status: WorkingStatus = {
     result: 'skipped',
     state: 'declined',

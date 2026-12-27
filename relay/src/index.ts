@@ -944,7 +944,7 @@ interface SelectBestDaemonLaneContext {
 function selectBestDaemon(
   candidates: readonly DaemonCandidate[],
   activeCounts: ReadonlyMap<string, number>,
-  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'trigger' | 'allowedOutputs' | 'model' | 'metadata'> & { repo?: Pick<JobSpec['repo'], 'owner' | 'name'> },
+  spec: JobSpec,
   laneContext?: SelectBestDaemonLaneContext,
 ): DaemonCandidate | null {
   let selected: DaemonCandidate | null = null
@@ -964,7 +964,8 @@ function selectBestDaemon(
       continue
     if (laneContext) {
       const laneBackoffUntil = laneContext.activeLaneBackoffs.get(`${daemonId}\0${jobLane}`) ?? 0
-      if (laneBackoffUntil > laneContext.now)
+      const jobBackoffUntil = laneContext.activeLaneBackoffs.get(`${daemonId}\0job:${spec.id}`) ?? 0
+      if (Math.max(laneBackoffUntil, jobBackoffUntil) > laneContext.now)
         continue
       const laneLimit = laneLimits?.[jobLane]
       if (laneLimit !== undefined) {
@@ -3686,7 +3687,7 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
       case 'DaemonJobRejected': {
-        await this.handleDaemonJobRejected(ws, attachment, frame.jobId, frame.reason, frame.lane)
+        await this.handleDaemonJobRejected(ws, attachment, frame)
         return
       }
       case 'DaemonEvent': {
@@ -3866,9 +3867,7 @@ export class BridgeRelay extends DurableObject<Env> {
   private async handleDaemonJobRejected(
     ws: WebSocket,
     attachment: AuthenticatedDaemonAttachment,
-    jobId: string,
-    reason: 'draining' | 'at_capacity',
-    lane?: ExecutionLane,
+    { jobId, reason, lane, jobOnly }: Extract<DaemonToRelayFrame, { _tag: 'DaemonJobRejected' }>,
   ): Promise<void> {
     const job = this.getJob(jobId)
     if (!job) {
@@ -3899,8 +3898,10 @@ export class BridgeRelay extends DurableObject<Env> {
       this.markDaemonOwnerDraining(attachment.daemonId, attachment.instanceId)
     }
     else {
-      retryAt = Date.now() + CONCURRENCY_RETRY_DELAY_MS
-      if (lane !== undefined)
+      retryAt = Date.now() + (jobOnly ? 10_000 : CONCURRENCY_RETRY_DELAY_MS)
+      if (jobOnly)
+        this.setDaemonLaneBackoff(attachment.daemonId, `job:${jobId}`, retryAt)
+      else if (lane !== undefined)
         this.setDaemonLaneBackoff(attachment.daemonId, lane, retryAt)
       else
         this.setDaemonBackoff(attachment.daemonId, retryAt)
@@ -4630,7 +4631,8 @@ export class BridgeRelay extends DurableObject<Env> {
     )
   }
 
-  private setDaemonLaneBackoff(daemonId: string, lane: ExecutionLane, untilAt: number): void {
+  // Job keys share the expiry alarm and storage with lanes but never block another job.
+  private setDaemonLaneBackoff(daemonId: string, lane: ExecutionLane | `job:${string}`, untilAt: number): void {
     this.ctx.storage.sql.exec(
       'INSERT OR REPLACE INTO daemon_lane_backoffs (daemon_id, lane, until_at) VALUES (?, ?, ?)',
       daemonId,

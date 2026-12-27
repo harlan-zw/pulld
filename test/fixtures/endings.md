@@ -26,21 +26,21 @@
 | the settings could not be read | 🟡 Please read the rest yourself. No problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings ask for a view of the risk, and there is none | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings ask for that view, and GitHub lists no files | 🟡 Please read the rest yourself. No problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
-| no machine is free | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | grey | green | none | off | skipped, daemon_busy, try again |
+| no machine is free | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | red | red | none | off | skipped, daemon_busy, try again |
 | a person paused every machine | ⚪ Not reviewed yet. Reviews are paused here. | grey | green | none | off | skipped, deferred, try again |
 | every machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | skipped, deferred, try again |
-| no machine is online | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | grey | green | none | off | skipped, daemon_offline, try again |
-| the service knows no machine | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | grey | green | none | off | skipped, daemon_offline, try again |
+| no machine is online | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | red | red | none | off | skipped, daemon_offline, try again |
+| the service knows no machine | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | red | red | none | off | skipped, daemon_offline, try again |
 | no machine may take this one | ⚪ Not reviewed. The review could not start. | red | red | none | off | incomplete, failed |
 | reviews are paused | ⚪ Not reviewed yet. Reviews are paused here. | grey | green | none | off | skipped, deferred, try again |
 | the reviews of today are used up | ⚪ Not reviewed yet. The reviews for today are used up. | grey | green | none | off | skipped, deferred, try again |
 | the machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | skipped, deferred, try again |
-| the machine put it off | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | grey | green | none | off | skipped, deferred, try again |
+| the machine put it off | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | red | red | none | off | skipped, deferred, try again |
 | a plan limit | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | incomplete, provider_capacity, try again |
 | a limit that nobody confirmed | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | red | red | none | off | incomplete, provider_capacity, try again |
 | a plan limit, and the settings require a review | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | red | red | none | off | incomplete, provider_capacity, try again |
 | the reviewer failed | ⚪ Not reviewed. The review stopped before it finished. | red | red | none | off | incomplete, failed |
-| somebody cancelled it | ⚪ Not reviewed. The review stopped before it finished. | grey | green | none | off | incomplete, cancelled |
+| somebody cancelled it | ⚪ Not reviewed. The review stopped before it finished. | red | red | none | off | incomplete, cancelled |
 | the reviewer gave no answer | ⚪ Not reviewed. The review stopped before it finished. | red | red | none | off | incomplete, failed |
 | the connection broke | ⚪ Not reviewed. The review stopped before it finished. | grey | red | none | off | incomplete, error |
 | the service refused it | ⚪ Not reviewed. The review stopped before it finished. | grey | red | none | off | incomplete, error |
@@ -176,21 +176,21 @@
 | the settings could not be read | 🟡 Please read the rest yourself. No problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings ask for a view of the risk, and there is none | 🟡 Please run the review again. A part of it is missing. | red | red | pulld:needs-review | off | incomplete, partial_review |
 | the settings ask for that view, and GitHub lists no files | 🟡 Please read the rest yourself. No problems found in the part reviewed. | red | red | pulld:needs-review | off | incomplete, partial_review |
-| no machine is free | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | grey | green | none | off | skipped, daemon_busy, try again |
+| no machine is free | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | red | red | none | off | skipped, daemon_busy, try again |
 | a person paused every machine | ⚪ Not reviewed yet. Reviews are paused here. | grey | green | none | off | skipped, deferred, try again |
 | every machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | skipped, deferred, try again |
-| no machine is online | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | grey | green | none | off | skipped, daemon_offline, try again |
-| the service knows no machine | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | grey | green | none | off | skipped, daemon_offline, try again |
+| no machine is online | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | red | red | none | off | skipped, daemon_offline, try again |
+| the service knows no machine | ⚪ Not reviewed yet. The machine that runs reviews here is offline. | red | red | none | off | skipped, daemon_offline, try again |
 | no machine may take this one | ⚪ Not reviewed. The review could not start. | red | red | none | off | incomplete, failed |
 | reviews are paused | ⚪ Not reviewed yet. Reviews are paused here. | grey | green | none | off | skipped, deferred, try again |
 | the reviews of today are used up | ⚪ Not reviewed yet. The reviews for today are used up. | grey | green | none | off | skipped, deferred, try again |
 | the machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | skipped, deferred, try again |
-| the machine put it off | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | grey | green | none | off | skipped, deferred, try again |
+| the machine put it off | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | red | red | none | off | skipped, deferred, try again |
 | a plan limit | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | incomplete, provider_capacity, try again |
 | a limit that nobody confirmed | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | red | red | none | off | incomplete, provider_capacity, try again |
 | a plan limit, and the settings require a review | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | red | red | none | off | incomplete, provider_capacity, try again |
 | the reviewer failed | ⚪ Not reviewed. The review stopped before it finished. | red | red | none | off | incomplete, failed |
-| somebody cancelled it | ⚪ Not reviewed. The review stopped before it finished. | grey | green | none | off | incomplete, cancelled |
+| somebody cancelled it | ⚪ Not reviewed. The review stopped before it finished. | red | red | none | off | incomplete, cancelled |
 | the reviewer gave no answer | ⚪ Not reviewed. The review stopped before it finished. | red | red | none | off | incomplete, failed |
 | the connection broke | ⚪ Not reviewed. The review stopped before it finished. | grey | red | none | off | incomplete, error |
 | the service refused it | ⚪ Not reviewed. The review stopped before it finished. | grey | red | none | off | incomplete, error |

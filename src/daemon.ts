@@ -1590,7 +1590,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
   const reviewBudget = createReviewBudget()
   const drivers = options.controlSocketPath ? options.drivers.map(reviewBudget.track) : options.drivers
-  const selectDriver = async (
+  const reservations = new Map<AgentDriver, Promise<void>>()
+  function reserve(driver: AgentDriver) {
+    if (!driver.exclusive)
+      return
+    let release!: () => void
+    reservations.set(driver, new Promise<void>((resolve) => {
+      release = resolve
+    }))
+    return () => {
+      reservations.delete(driver)
+      release()
+    }
+  }
+  const selectDriver = (
     job: JobSpec,
     selectOptions: {
       excludeIds?: ReadonlySet<ConcreteAgentBackend>
@@ -1598,10 +1611,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       driverOrder?: readonly ConcreteAgentBackend[]
       ignoreDefaultAgent?: boolean
     } = {},
-  ): Promise<AgentDriver | null> => {
-    if (driverStatuses.size === 0 && options.drivers.length > 0)
-      await probeAllDrivers()
-
+  ): AgentDriver | { whenFree: Promise<void> } | null => {
     const byId = new Map<ConcreteAgentBackend, AgentDriver>()
     for (const driver of drivers)
       byId.set(driver.id, driver)
@@ -1609,13 +1619,16 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     const excludeIds = selectOptions.excludeIds
     const allowCooledFallback = selectOptions.allowCooledFallback ?? false
     const isReady = (id: ConcreteAgentBackend): boolean => driverStatuses.get(id)?.ready === true
-
-    if (job.backend !== 'auto') {
-      if (excludeIds?.has(job.backend) || isDriverBlockedForJob(job.backend, job))
+    const pinned = (id: ConcreteAgentBackend) => {
+      const driver = byId.get(id)
+      if (!driver || excludeIds?.has(id) || !isReady(id) || isDriverBlockedForJob(id, job))
         return null
-      const exact = byId.get(job.backend)
-      return exact && isReady(exact.id) ? exact : null
+      const whenFree = reservations.get(driver)
+      return whenFree ? { whenFree } : driver
     }
+
+    if (job.backend !== 'auto')
+      return pinned(job.backend)
 
     const candidates = orderedCandidateIds(selectOptions.driverOrder, selectOptions.ignoreDefaultAgent)
 
@@ -1623,16 +1636,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     // forward a pinned model to a different fallback provider when its target is sandbox-blocked.
     if (job.model?.trim()) {
       const inferred = inferBackendFromModel(job.model)
-      if (inferred) {
-        if (excludeIds?.has(inferred) || isDriverBlockedForJob(inferred, job))
-          return null
-        const target = byId.get(inferred)
-        return target && isReady(target.id) ? target : null
-      }
+      if (inferred)
+        return pinned(inferred)
       const preferred = candidates.find(id => !excludeIds?.has(id) && byId.has(id) && isReady(id))
-      if (!preferred || isDriverBlockedForJob(preferred, job))
-        return null
-      return byId.get(preferred)!
+      return preferred ? pinned(preferred) : null
     }
 
     const ready = candidates.filter(
@@ -1646,9 +1653,16 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     const currentTime = now()
     let leastRecentlyCooled: { id: ConcreteAgentBackend, until: number } | null = null
+    let waiting: Promise<void> | undefined
 
     for (const candidateId of readyCandidates) {
       const cooldownUntil = getCooldownUntil(candidateId, currentTime)
+      const whenFree = reservations.get(byId.get(candidateId)!)
+      if (whenFree) {
+        if (cooldownUntil === undefined)
+          waiting ??= whenFree
+        continue
+      }
       if (cooldownUntil === undefined)
         return byId.get(candidateId)!
       if (leastRecentlyCooled === null || cooldownUntil < leastRecentlyCooled.until)
@@ -1657,7 +1671,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     if (allowCooledFallback && leastRecentlyCooled !== null)
       return byId.get(leastRecentlyCooled.id)!
-    return null
+    return waiting ? { whenFree: waiting } : null
   }
 
   const wakeVerifyWaiter = (entry: ActiveJobEntry, feedback: VerifyFeedback | null): void => {
@@ -1841,6 +1855,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     const completionState: { event: Extract<JobEventPayload, { type: 'job.completed' }> | null } = { event: null }
     let jobClaimed = false
     let claimedBackend: ConcreteAgentBackend | undefined
+    let releaseDriver: (() => void) | undefined
 
     const finishWithStatus = (
       status: 'succeeded' | 'failed' | 'cancelled',
@@ -1874,10 +1889,18 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
 
-      let activeDriver = await selectDriver(job, {
+      if (driverStatuses.size === 0 && options.drivers.length > 0)
+        await probeAllDrivers()
+      // Select and reserve in one turn, before charging the job to the lane.
+      const selected = selectDriver(job, {
         driverOrder: laneProfile.driverOrder,
         ignoreDefaultAgent: hasExplicitLaneDriverOrder,
       })
+      if (selected && 'whenFree' in selected) {
+        sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'at_capacity', lane, jobOnly: true })
+        return
+      }
+      let activeDriver = selected
       // The change can be trusted while the agent only reads it.
       const agentTrustTier = resolveAgentTrustTier(job)
       if (!activeDriver) {
@@ -1926,6 +1949,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
 
+      releaseDriver = reserve(activeDriver)
       const jobStartedAtMs = Date.now()
       const resolveDriverModel = (driverId: ConcreteAgentBackend): string | undefined => {
         const explicitModel = job.model?.trim()
@@ -2242,13 +2266,26 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           }
           if (failureTag === 'Capacity' || failureTag === 'ContentPolicy') {
             if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals && !reviewRetried) {
-              const nextDriver = await selectDriver(job, {
+              releaseDriver?.()
+              releaseDriver = undefined
+              const fallback = () => selectDriver(job, {
                 excludeIds: triedDrivers,
                 allowCooledFallback: false,
                 driverOrder: laneProfile.driverOrder,
                 ignoreDefaultAgent: hasExplicitLaneDriverOrder,
               })
+              // A claimed job cannot return to the queue. Its timer and cancellation still apply.
+              let nextDriver = fallback()
+              while (nextDriver && 'whenFree' in nextDriver) {
+                const ready = await raceWithAbort(nextDriver.whenFree.then(() => ok(undefined)), entry)
+                if (!ready) {
+                  finishWithStatus(entry.cancelled ? 'cancelled' : 'failed', entry.cancelReason ?? 'The fallback provider was busy until the job timed out.', totalUsage)
+                  return
+                }
+                nextDriver = fallback()
+              }
               if (nextDriver) {
+                releaseDriver = reserve(nextDriver)
                 const failedDriverId = activeDriver.id
                 const previousSandbox = sandbox
                 sandbox = null
@@ -2577,6 +2614,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const finalJobScrubber = getJobScrubberOpts(job.id)
       // Release the concurrency slot before notifying the relay so an immediate follow-up
       // JobAssign never races with activeJobs cleanup.
+      releaseDriver?.()
       activeJobs.delete(job.id)
       activeByLane[lane] = Math.max(0, activeByLane[lane] - 1)
       if (!jobClaimed)

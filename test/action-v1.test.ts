@@ -1287,6 +1287,30 @@ describe('pulld action v1', () => {
     }
   })
 
+  it('defers scheduled work as soon as the relay confirms all matching workers are paused', async () => {
+    const socket = new MockActionSocket('wss://relay.example.com')
+    const res = await runAction({
+      relayUrl: 'https://relay.example.com',
+      repository: 'acme/app',
+      headSha: 'a'.repeat(40),
+      trigger: 'schedule',
+      prompt: 'Check dependencies',
+      skipSnapshot: true,
+      relayToken: 'test',
+      waitForDaemonSec: 0.2,
+      fetch: async () => Response.json({ id: 'scheduled', state: 'queued', connectedWorkers: 2, pausedWorkers: 2 }, { status: 201 }),
+      createWebSocket: () => {
+        queueMicrotask(() => {
+          socket.open()
+          socket.receive({ _tag: 'RelayReplayDone', jobId: 'scheduled', lastSeq: 1, state: 'queued' })
+        })
+        return socket
+      },
+    })
+    expect(res).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'deferred', shouldFail: false } })
+    expect(socket.sent).toContainEqual({ _tag: 'ClientCancel', jobId: 'scheduled', reason: 'All workers for this schedule are paused.' })
+  })
+
   it('distinguishes daemon_busy from daemon_offline and waits queueWaitSec when daemons are connected', async () => {
     let registeredJobId = ''
     const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {

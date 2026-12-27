@@ -102,6 +102,8 @@ export interface VerifyFeedback {
 
 export interface AgentDriver {
   readonly id: ConcreteAgentBackend
+  /** Only one job can use this driver at a time, even across lanes. */
+  readonly exclusive?: true
   probe: (signal?: AbortSignal) => Promise<DaemonDriverStatus>
   run: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
   /** The provider's own code review, when it has one. It ignores our prompts and returns one `post_review`. */

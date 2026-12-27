@@ -878,6 +878,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
   return {
     id: 'codex',
+    // Keep the login lock as well. Other processes can use the same home.
+    ...(planLogin || (!sandboxed && !baseEnv.CODEX_API_KEY?.trim() && !baseEnv.OPENAI_API_KEY?.trim()) ? { exclusive: true } : {}),
     probe(signal?: AbortSignal): Promise<DaemonDriverStatus> {
       if (signal?.aborted)
         return Promise.resolve({ kind: 'codex', id: 'codex', ready: false, detail: 'Probe cancelled.' })
