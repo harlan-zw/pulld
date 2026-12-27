@@ -427,7 +427,11 @@ If branch protection requires the review job or the `pulld / review` check, leav
 GitHub accepts a skipped job as a successful required check. A skipped review publishes no App check.
 
 The [shared workflow](../../.github/workflows/pulld.yml) requires an App ID from `PULLD_APP_ID` or the `app-id` input to skip reviews.
-If you use a GitHub App and reviews are optional, set the repository Actions variable `PULLD_SKIP_BOT_PRS` to `true`.
+If you use a GitHub App, check the required jobs and checks for every protected branch.
+If both are optional, set the repository Actions variable `PULLD_SKIP_BOT_PRS` to `review-optional:OWNER/REPO`.
+For example, use `review-optional:acme/app` to confirm reviews are optional in `acme/app`.
+The workflow ignores `true` and confirmations for other repositories.
+
 The workflow checks who opened the pull request before assigning a runner.
 It skips automatic reviews for GitHub bots, even when a person pushes a change.
 Maintainers can still request a review in a comment.
