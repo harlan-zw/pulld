@@ -205,6 +205,7 @@ interface LocalToolBrokerHandle {
 
 interface ActiveJobEntry {
   jobId: string
+  driver?: AgentDriver
   assignmentToken?: string
   abortController: AbortController
   pids: Set<number>
@@ -1590,7 +1591,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
   const reviewBudget = createReviewBudget()
   const drivers = options.controlSocketPath ? options.drivers.map(reviewBudget.track) : options.drivers
-  const selectDriver = async (
+  const selectDriver = (
     job: JobSpec,
     selectOptions: {
       excludeIds?: ReadonlySet<ConcreteAgentBackend>
@@ -1598,24 +1599,25 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       driverOrder?: readonly ConcreteAgentBackend[]
       ignoreDefaultAgent?: boolean
     } = {},
-  ): Promise<AgentDriver | null> => {
-    if (driverStatuses.size === 0 && options.drivers.length > 0)
-      await probeAllDrivers()
-
+  ): AgentDriver | 'busy' | null => {
     const byId = new Map<ConcreteAgentBackend, AgentDriver>()
     for (const driver of drivers)
       byId.set(driver.id, driver)
 
+    const busy = (driver: AgentDriver) => driver.exclusive && [...activeJobs.values()].some(entry => entry.driver === driver)
+
     const excludeIds = selectOptions.excludeIds
     const allowCooledFallback = selectOptions.allowCooledFallback ?? false
     const isReady = (id: ConcreteAgentBackend): boolean => driverStatuses.get(id)?.ready === true
-
-    if (job.backend !== 'auto') {
-      if (excludeIds?.has(job.backend) || isDriverBlockedForJob(job.backend, job))
+    const pinned = (id: ConcreteAgentBackend) => {
+      const driver = byId.get(id)
+      if (!driver || excludeIds?.has(id) || !isReady(id) || isDriverBlockedForJob(id, job))
         return null
-      const exact = byId.get(job.backend)
-      return exact && isReady(exact.id) ? exact : null
+      return busy(driver) ? 'busy' as const : driver
     }
+
+    if (job.backend !== 'auto')
+      return pinned(job.backend)
 
     const candidates = orderedCandidateIds(selectOptions.driverOrder, selectOptions.ignoreDefaultAgent)
 
@@ -1623,16 +1625,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     // forward a pinned model to a different fallback provider when its target is sandbox-blocked.
     if (job.model?.trim()) {
       const inferred = inferBackendFromModel(job.model)
-      if (inferred) {
-        if (excludeIds?.has(inferred) || isDriverBlockedForJob(inferred, job))
-          return null
-        const target = byId.get(inferred)
-        return target && isReady(target.id) ? target : null
-      }
+      if (inferred)
+        return pinned(inferred)
       const preferred = candidates.find(id => !excludeIds?.has(id) && byId.has(id) && isReady(id))
-      if (!preferred || isDriverBlockedForJob(preferred, job))
-        return null
-      return byId.get(preferred)!
+      return preferred ? pinned(preferred) : null
     }
 
     const ready = candidates.filter(
@@ -1646,9 +1642,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     const currentTime = now()
     let leastRecentlyCooled: { id: ConcreteAgentBackend, until: number } | null = null
+    let waiting = false
 
     for (const candidateId of readyCandidates) {
       const cooldownUntil = getCooldownUntil(candidateId, currentTime)
+      if (busy(byId.get(candidateId)!)) {
+        waiting ||= cooldownUntil === undefined
+        continue
+      }
       if (cooldownUntil === undefined)
         return byId.get(candidateId)!
       if (leastRecentlyCooled === null || cooldownUntil < leastRecentlyCooled.until)
@@ -1657,7 +1658,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     if (allowCooledFallback && leastRecentlyCooled !== null)
       return byId.get(leastRecentlyCooled.id)!
-    return null
+    return waiting ? 'busy' : null
   }
 
   const wakeVerifyWaiter = (entry: ActiveJobEntry, feedback: VerifyFeedback | null): void => {
@@ -1874,10 +1875,18 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
 
-      let activeDriver = await selectDriver(job, {
+      if (driverStatuses.size === 0 && options.drivers.length > 0)
+        await probeAllDrivers()
+      // Select and reserve in one turn, before charging the job to the lane.
+      const selected = selectDriver(job, {
         driverOrder: laneProfile.driverOrder,
         ignoreDefaultAgent: hasExplicitLaneDriverOrder,
       })
+      if (selected === 'busy') {
+        sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'at_capacity', lane })
+        return
+      }
+      let activeDriver = selected
       // The change can be trusted while the agent only reads it.
       const agentTrustTier = resolveAgentTrustTier(job)
       if (!activeDriver) {
@@ -1926,6 +1935,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
 
+      entry.driver = activeDriver
       const jobStartedAtMs = Date.now()
       const resolveDriverModel = (driverId: ConcreteAgentBackend): string | undefined => {
         const explicitModel = job.model?.trim()
@@ -2242,13 +2252,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           }
           if (failureTag === 'Capacity' || failureTag === 'ContentPolicy') {
             if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals && !reviewRetried) {
-              const nextDriver = await selectDriver(job, {
+              const nextDriver = selectDriver(job, {
                 excludeIds: triedDrivers,
                 allowCooledFallback: false,
                 driverOrder: laneProfile.driverOrder,
                 ignoreDefaultAgent: hasExplicitLaneDriverOrder,
               })
-              if (nextDriver) {
+              if (nextDriver && nextDriver !== 'busy') {
+                entry.driver = nextDriver
                 const failedDriverId = activeDriver.id
                 const previousSandbox = sandbox
                 sandbox = null

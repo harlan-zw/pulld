@@ -200,7 +200,7 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
     expect(shown(github).color).toBe('grey')
   })
 
-  it('follows a commit that nobody reviewed', async () => {
+  it('keeps an offline review red after a reply but respects an explicit skip', async () => {
     const { github, thread } = await start()
     github.push({}, SECOND)
     // The App gives no review because the author asked for that, and the Action because no machine is online.
@@ -210,7 +210,7 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
     expect(shown(github).color).toBe('red')
     github.state.isOffline = false
     await github.reply(thread, 'on purpose', { decision: 'on purpose' })
-    expect(shown(github).color).toBe('grey')
+    expect(shown(github).color).toBe(route === 'GitHub Actions' ? 'red' : 'grey')
   })
 
   it('stays red when a person closes a problem on another pull request with the same commit', async () => {

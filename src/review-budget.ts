@@ -92,6 +92,7 @@ export function createReviewBudget() {
   function track(driver: AgentDriver): AgentDriver {
     return {
       id: driver.id,
+      ...(driver.exclusive ? { exclusive: true } : {}),
       probe: signal => driver.probe(signal),
       run: ctx => observe(driver.id, ctx, () => driver.run(ctx)),
       resume: (ctx, sessionId, feedback) => observe(driver.id, ctx, () => driver.resume(ctx, sessionId, feedback)),

@@ -16,7 +16,9 @@ A successful job can skip review. Use the outputs from the [composite action](..
 | `review-retryable` | `true` for busy or offline daemons, agent provider limits, deferred jobs and unverified PR state. |
 
 When a daemon pauses a lane, the relay can assign work to another matching daemon.
-If all matching daemons paused that lane, a job waits 30 seconds, as when no daemon is online. An explicit `INPUT_QUEUE_WAIT_SEC` replaces the 30 seconds.
+If all matching daemons paused that lane, a job normally waits 30 seconds.
+A trusted scheduled job stops waiting when the relay confirms a manual pause and the job is still queued.
+An explicit `INPUT_QUEUE_WAIT_SEC` sets the wait in both cases.
 Then the comment says that a person paused the reviews, or that the plan reached its limit.
 If no daemon can run a required security pass, the check fails and reports `incomplete`.
 Check `review-retryable` before requesting a new review on the latest commit.
@@ -416,9 +418,25 @@ If the pull request closed or has a newer commit, Pulldemon cancels the review.
 The daemon gives this check three seconds before it starts the agent. If GitHub needs longer, the agent can start first.
 
 The extra wait stays within the job timeout. An explicit `INPUT_QUEUE_WAIT_SEC` sets a single hard limit.
-If the review still shows **Waiting** after the timeout, rerun the workflow when a daemon has capacity.
+If no daemon claims a required review before the timeout, the workflow job and the App check fail.
+When a daemon has capacity, rerun the workflow on the current commit.
+
+## Run private reviews on a self-hosted runner
+
+Set the repository Actions variable `PULLD_REVIEW_RUNNER` to a dedicated Linux runner label.
+Use an isolated, disposable runner with Git, Bash and standard Ubuntu tools. Keep deployment credentials off it.
+The [shared workflow](../../.github/workflows/pulld.yml) uses that label only for pull requests from the same private repository.
+The author must be an owner, member or collaborator.
+Other events keep the GitHub runner. To restore the default for all reviews, remove the variable.
+Pulldemon does not install packages or change kernel settings on self-hosted runners.
+Patch verification still requires Bubblewrap.
 
 ## Handle provider limits and auth failures
+
+One job at a time can use a shared Codex login on a daemon.
+Automatic selection tries the next eligible provider while the login is busy.
+If a review requires Codex, it stays queued until a slot opens or the queue timeout expires.
+API keys keep their configured concurrency.
 
 Set `driverOrder` in `~/.config/pulld/profile.yaml` so Pulldemon fails over automatically when a provider hits usage or rate limits:
 
