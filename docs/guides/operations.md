@@ -29,6 +29,8 @@ else
 ```
 
 Only a completed review of this revision has a verdict.
+The reader requires a stored result before it can return `ready`.
+An older comment can still explain a blocker.
 For `review` or `delicate`, ask a maintainer to read the change.
 A failed retry can carry a `previousBlocker`. It still needs attention.
 If trusted reviews disagree, the result is `unverified`.

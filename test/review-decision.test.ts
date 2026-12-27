@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { expect, it } from 'vitest'
+import { formatResultMarker } from '../src/core/result.ts'
 import { resolvePullRequestReview } from '../src/index.ts'
 
 const revision = { headSha: 'a'.repeat(40), baseRef: 'main', baseSha: 'b'.repeat(40) }
@@ -54,6 +55,20 @@ it('keeps a verified blocker when another retry remembers Ready', () => {
   })
 })
 
+it.each(['reviewing', 'blocked'] as const)('keeps distinct open problems from both comments during %s', (result) => {
+  const problem = (letter: string) => ({ id: letter.repeat(64), summary: letter, confidence: 96, severity: 'high' as const, state: 'open' as const })
+  const first = { result: 'blocked' as const, problems: [problem('a')] }
+  const second = { result: 'blocked' as const, problems: [problem('b')] }
+  const initial = { ...blocked, body: blocked.body.replace(/<!-- pulld:result:.*$/, formatResultMarker(first)) }
+  const marker = formatResultMarker(result === 'reviewing' ? { result, previous: second, problems: [] } : second)
+  const later = { ...ready, body: ready.body.replace(/<!-- pulld:result:.*$/, marker) }
+  const moved = resolvePullRequestReview({ ...input, headSha: 'f'.repeat(40), comments: [initial, later] })
+  expect(moved).toMatchObject({ previousBlocker: { problems: expect.arrayContaining([problem('a'), problem('b')]) } })
+  const decision = resolvePullRequestReview({ ...input, comments: [initial, later] })
+  const problems = decision.status === 'completed' ? decision.problems : 'previousBlocker' in decision && decision.previousBlocker?.problems
+  expect(problems && problems.map(item => item.summary).sort()).toEqual(['a', 'b'])
+})
+
 it('keeps a blocker across overlapping retries', () => {
   expect(resolvePullRequestReview({ ...input, comments: [ready, retryWith('blocked', 5), retryWith('ready', 6)] })).toMatchObject({
     status: 'reviewing',
@@ -82,6 +97,11 @@ it('withholds readiness for conflicting verdicts', () => {
 
 it('requires the configured publisher even when a different app copies the marker', () => {
   expect(resolvePullRequestReview({ ...input, comments: [{ ...ready, performed_via_github_app: { id: 321 } }] })).toMatchObject({ status: 'missing' })
+})
+
+it('does not infer readiness from a headline without a stored result', () => {
+  const body = ready.body.replace(/<!-- pulld:result:.*$/, '🟢 **Ready**')
+  expect(resolvePullRequestReview({ ...input, comments: [{ ...ready, body }] })).toMatchObject({ status: 'incomplete' })
 })
 
 it('requires all comment pages', () => {

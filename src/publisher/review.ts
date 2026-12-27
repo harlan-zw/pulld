@@ -27,7 +27,6 @@ import {
   keepEarlierBlocker,
   legacyReviewHeader,
   normalizeBranchRefName,
-  readFinishedReview,
   renderInlineFindingComment,
   renderResolvedThreadBody,
   storedProblem,
@@ -178,11 +177,10 @@ export async function publishPostReview(
     { maxPages: MAX_STATE_ISSUE_PAGES, signal },
   )
   const overviews = overviewSearch._tag === 'Ok' ? reviewComments(overviewSearch.value.items, proposal.prNumber, trustOptions) : []
-  const { history } = selectOverview(overviews, { headSha: options.headSha, baseRef: baseBranch, baseSha: options.reviewedBaseSha })
+  const { history, previous } = selectOverview(overviews, { headSha: options.headSha, baseRef: baseBranch, baseSha: options.reviewedBaseSha })
   const existingOverview = history?.raw
 
   const threads = await readReviewThreads((query, variables) => githubGraphql('review', query, variables, signal), { owner: ctx.owner, name: ctx.name, number: proposal.prNumber })
-  const previous = readFinishedReview(String(existingOverview?.body ?? ''))
   const { problems: before, threads: ownThreads, lostBlockers } = recallProblems({
     review: previous,
     threads,

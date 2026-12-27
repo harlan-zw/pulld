@@ -221,7 +221,6 @@ import {
   hasRepairLineage,
   normalizeBranchRefName,
   problemId,
-  readFinishedReview,
   readReviewResult,
   renderWorkingStatusComment,
   UNCHECKED_PROBLEM_LABEL,
@@ -3269,7 +3268,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
 
-    previousReview = existingOverview ? readFinishedReview(existingOverview.body) : undefined
+    previousReview = inspectedRes._tag === 'Ok' ? inspectedRes.value.previous : undefined
     if (existingOverview || (priorFindingsRes._tag === 'Ok' && priorFindingsRes.value.length > 0)) {
       const recalled = recallProblems({ review: previousReview, threads: threads ?? await readThreads(effectivePrNumber), trustOptions })
       earlierProblems = recalled.problems

@@ -1,12 +1,12 @@
 import type { ReviewResult, ReviewResultName, StoredProblem } from '../core/result.ts'
 import { checksHeadline, MAX_IN_SIGHT, notReviewedHeadline } from '../core/render.ts'
-import { MAX_MARKER_CHARS, readResultMarker } from '../core/result.ts'
+import { blocksMerge, isFinished, MAX_MARKER_CHARS, readResultMarker } from '../core/result.ts'
 import { githubObject } from '../github-auth.ts'
 import { linkMergedChanges } from '../outcomes.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { isTrustedStateAuthor } from '../publisher/types.ts'
 import { formatCliReviewMarker } from '../pull-request-comment.ts'
-import { selectOverview } from '../review-decision.ts'
+import { revisionVerdict, selectOverview } from '../review-decision.ts'
 import { describeLostBlockers, extractReviewedSha, findingLocation, formatOverviewMarker, plural, readDismissedMarker, readFinishedReview, readReviewResult, sanitizeHttpsUrl } from '../review-format.ts'
 
 /** One pull request, as GitHub describes it. */
@@ -164,6 +164,7 @@ function isReviewOf(body: unknown, number: number): body is string {
 
 interface FoundReview {
   conflict: boolean
+  unverifiedBase: boolean
   body: string
   /** What the comment says now. */
   now: ReviewResult | undefined
@@ -188,23 +189,20 @@ function findReview(pull: PullRequestFacts, trust: ReportTrust): FoundReview | u
     const hidden = hiddenLines(body)
     const reviewedSha = extractReviewedSha(hidden.join('\n'))
     const finished = readFinishedReview(body)
-    const covers: Covers = !finished ? 'none' : reviewedSha === pull.headSha ? 'newest' : reviewedSha ? 'older' : finished.partial ? 'part' : 'unnamed'
+    const now = readReviewResult(body)
+    const unverifiedBase = pull.state === 'open' && reviewedSha === pull.headSha && !!pull.baseSha && !!pull.baseRef
+      && now !== undefined && isFinished(now) && !now.partial
+      && typeof revisionVerdict(body, { headSha: pull.headSha, baseSha: pull.baseSha, baseRef: pull.baseRef }) === 'string'
+    const covers: Covers = !finished || unverifiedBase ? 'none' : reviewedSha === pull.headSha ? 'newest' : reviewedSha ? 'older' : finished.partial ? 'part' : 'unnamed'
     const isStored = readResultMarker(body) !== undefined
     // Nobody counts the fixed problems that leave a full marker first.
     const isFull = hidden.some(line => line.length > MAX_MARKER_CHARS * 0.9)
     const isWhole = isStored && finished !== undefined && !finished.omitted && !finished.lostBlockers && !isFull
-    return [{ body, now: readReviewResult(body), finished, reviewedSha, covers, isStored, isWhole, dismissed, url: githubUrl(comment.html_url), id: comment.id, updated_at: comment.updated_at }]
+    return [{ body, unverifiedBase, now, finished, reviewedSha, covers, isStored, isWhole, dismissed, url: githubUrl(comment.html_url), id: comment.id, updated_at: comment.updated_at }]
   })
-  const { selected, conflict, blocker } = selectOverview(reviews, pull)
-  if (!selected)
-    return
-  const earlier = blocker?.finished
-  if (!earlier || blocker === selected)
-    return { ...selected, conflict }
-  const latest = selected.finished?.problems ?? []
-  const ids = new Set(latest.map(problem => problem.id))
-  const problems = [...latest, ...earlier.problems.filter(problem => !ids.has(problem.id))]
-  return { ...selected, conflict, finished: { ...earlier, problems } }
+  const { selected, conflict, previous } = selectOverview(reviews, pull)
+  if (selected)
+    return { ...selected, conflict, finished: previous }
 }
 
 /** The page opens no other site. */
@@ -248,9 +246,11 @@ function describeOlderResult({ result, problems, lostBlockers = 0 }: ReviewResul
 
 const OLDER_TONES: Partial<Record<ReviewResultName, Tone>> = { ready: 'clear', review: 'look', delicate: 'look', blocked: 'problems', dismiss: 'problems' }
 
-function readAnswer({ body, now, isStored, conflict }: FoundReview): { answer: string, tone: Tone } {
+function readAnswer({ body, now, isStored, conflict, unverifiedBase }: FoundReview): { answer: string, tone: Tone } {
   if (conflict)
     return { answer: 'Reviews disagree about this revision. Check the findings.', tone: 'problems' }
+  if (unverifiedBase && !blocksMerge(now))
+    return { answer: 'This review does not confirm the change against the current base.', tone: 'look' }
   const first = body.trimStart().split(/\r?\n/).find(line => !/^<!-- pulld:[^>]+ -->$/.test(line.trim())) ?? ''
   const [, dot = '', words = ''] = /^(\S+) \*\*(.+?)\*\*/.exec(first) ?? []
   if (isStored && words)
