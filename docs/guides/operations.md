@@ -421,6 +421,17 @@ The extra wait stays within the job timeout. An explicit `INPUT_QUEUE_WAIT_SEC` 
 If no daemon claims a required review before the timeout, the workflow job and the App check fail.
 When a daemon has capacity, rerun the workflow on the current commit.
 
+## Skip automatic reviews of bot pull requests
+
+If branch protection requires the review job or the `pulld / review` check, leave this setting off.
+GitHub accepts a skipped job as a successful required check. A skipped review publishes no App check.
+
+For repositories using [the shared workflow](../../.github/workflows/pulld.yml), set the Actions variable `PULLD_SKIP_BOT_PRS` to `true`.
+The workflow checks who opened the pull request before assigning a runner.
+It skips automatic reviews for GitHub bots, even when a person pushes a change.
+Maintainers can still request a review in a comment.
+Remove the variable to restore automatic reviews.
+
 ## Run private reviews on a self-hosted runner
 
 Set the repository Actions variable `PULLD_REVIEW_RUNNER` to a dedicated Linux runner label.

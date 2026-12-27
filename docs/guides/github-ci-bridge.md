@@ -93,8 +93,7 @@ Pin every reusable GitHub Actions workflow to `@v0`.
 
 Never check out untrusted fork code in a job that holds write permissions or OIDC access.
 
-- **Automatic reviews** skip drafts, forks and pull requests opened by bots.
-  Both the [caller](../../examples/workflows/pulld.yml) and the reusable `pulld.yml@v0` workflow check the author before requesting a runner.
+- **Automatic `pull_request` events:** Both the caller job in [pulld.yml](../../examples/workflows/pulld.yml) and the reusable `pulld.yml@v0` workflow skip fork and draft pull requests.
 - **Maintainer comments on fork pull requests:** When a maintainer comments on a fork pull request, `pulld.yml@v0` checks out only the trusted base branch with `fetch-depth: 1` to load `.pulld.yaml`.
   It sets `skip-snapshot: 'true'` and `trust-tier: 'untrusted'`, so fork code never enters the runner or daemon.
 - **Opt-in label reviews on fork pull requests:** Copy [examples/workflows/pulld-commands.yml](../../examples/workflows/pulld-commands.yml) into `.github/workflows/pulld-commands.yml`.

@@ -126,11 +126,7 @@ outsideAuthors: # only these logins
 
 Triage of an outside issue has no write tools. It can post one triage comment and set the matching label.
 
-Pulldemon skips automatic reviews of pull requests opened by bots, even when a person pushes a change.
-A maintainer can still request a review in a comment.
-If you require `pulld / review` before merging, request that review on a bot pull request.
-
-The `outsideAuthors` setting controls whether the review reads the title and description of a pull request by an outside author.
+The same setting covers the title and description of pull requests by bots and outside authors.
 By default, a review reads the changes but leaves that text out. The comment says so. A maintainer can include the text for one pull request by asking your GitHub App for a review in a comment.
 Your own agent needs no entry for its pull requests. A review reads the title and description of a pull request by a GitHub App when GitHub shows that the App belongs to:
 
