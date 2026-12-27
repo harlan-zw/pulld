@@ -25,11 +25,37 @@ it.each([[waiting, blocked], [blocked, waiting]])('uses the completed review reg
   expect(resolvePullRequestReview({ ...input, comments: [a, b] })).toMatchObject({ status: 'completed', verdict: 'blocked', commentId: 3 })
 })
 
-it('keeps a blocker when a retry carries a retained SHA', () => {
-  const retry = comment('reviewing', 5)
-  const marker = Buffer.from(JSON.stringify({ result: 'reviewing', problems: [], previous: { result: 'blocked', problems: [] } })).toString('base64')
+function retryWith(previous: string, id: number) {
+  const retry = comment('reviewing', id)
+  const marker = Buffer.from(JSON.stringify({ result: 'reviewing', problems: [], previous: { result: previous, problems: [] } })).toString('base64')
   retry.body = retry.body.replace(/pulld:result:v1:\S+/, `pulld:result:v1:${marker}`)
+  return retry
+}
+
+it('keeps a blocker when a retry carries a retained SHA', () => {
+  expect(resolvePullRequestReview({ ...input, comments: [ready, retryWith('blocked', 5)] })).toMatchObject({
+    status: 'reviewing',
+    previousBlocker: { commentId: 5, verdict: 'blocked' },
+  })
+})
+
+it('keeps a blocker when a retry and Ready share a timestamp', () => {
+  const retry = { ...retryWith('blocked', 2), updated_at: ready.updated_at }
   expect(resolvePullRequestReview({ ...input, comments: [ready, retry] })).toMatchObject({
+    status: 'reviewing',
+    previousBlocker: { commentId: 2, verdict: 'blocked' },
+  })
+})
+
+it('keeps a verified blocker when another retry remembers Ready', () => {
+  expect(resolvePullRequestReview({ ...input, comments: [blocked, retryWith('ready', 5)] })).toMatchObject({
+    status: 'reviewing',
+    previousBlocker: { commentId: 3, verdict: 'blocked' },
+  })
+})
+
+it('keeps a blocker across overlapping retries', () => {
+  expect(resolvePullRequestReview({ ...input, comments: [ready, retryWith('blocked', 5), retryWith('ready', 6)] })).toMatchObject({
     status: 'reviewing',
     previousBlocker: { commentId: 5, verdict: 'blocked' },
   })

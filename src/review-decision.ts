@@ -61,15 +61,16 @@ export function selectOverview<T extends Overview>(comments: readonly T[], revis
   const current = candidates.filter(item => item.current)
   const conflict = new Set(current.map(item => item.result?.result)).size > 1
   const verified = current.find(item => blocksMerge(item.result)) ?? current[0]
-  // Progress comments can carry the last reviewed SHA and findings. Only a
-  // completed review of another commit can safely be ignored as stale.
-  const attempt = candidates.find(item => !item.head || !item.result || !isFinished(item.result) || item.result.partial)
-  const selected = verified && attempt && attempt.time > verified.time ? attempt : verified ?? candidates[0]
-  const previous = selected?.finished && (!selected.finished.partial || blocksMerge(selected.finished))
-    ? selected
-    : verified ?? candidates.find(item => item.finished && (!item.finished.partial || blocksMerge(item.finished)))
-  const blocker = blocksMerge(previous?.finished) ? previous?.comment : undefined
-  const history = blocker && (!selected?.finished || selected.finished.partial) ? blocker : selected?.comment
+  // GitHub timestamps have second precision. A retry can retain the last
+  // reviewed SHA, but only another completed review can clear a blocker.
+  const completed = verified ?? candidates.find(item => item.head && item.result && isFinished(item.result) && !item.result.partial)
+  const attempts = candidates.filter(item => item.time >= (completed?.time ?? 0)
+    && (!item.head || !item.result || !isFinished(item.result) || item.result.partial))
+  const selected = attempts[0] ?? completed
+  const blocker = blocksMerge(completed?.finished)
+    ? completed?.comment
+    : attempts.find(item => blocksMerge(item.finished))?.comment
+  const history = blocker ?? selected?.comment
   return { selected: selected?.comment, current: selected?.current, conflict, blocker, history }
 }
 
