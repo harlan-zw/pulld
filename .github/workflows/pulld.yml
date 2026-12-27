@@ -139,6 +139,7 @@ jobs:
     if: >-
       (inputs.relay-url != '' || vars.PULLD_RELAY_URL != '') &&
       (vars.PULLD_SKIP_BOT_PRS != 'true' ||
+       (inputs.app-id == '' && vars.PULLD_APP_ID == '') ||
        (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') ||
        (github.event.action == 'labeled' && github.event.sender.type == 'User' && contains(fromJSON('["pulld:review","pulld:repair"]'), github.event.label.name)) ||
        (github.event.pull_request.user.type != 'Bot' && !endsWith(github.event.pull_request.user.login, '[bot]'))) &&

@@ -116,7 +116,7 @@ The review job fails when it finds a blocking problem. To run a downstream job t
 A red check stops a merge only when the branch rules of your repository require it:
 
 - **With a GitHub App**, require the check `pulld / review`, and not the job. A person can close a problem without a push. Then the check changes, and the job does not.
-- **Without a GitHub App**, require the job. After you close the last problem, use **Re-run failed jobs** in GitHub. The job stays red until that new review.
+- **Without a GitHub App**, require the job. The shared workflow ignores `PULLD_SKIP_BOT_PRS` without an App ID. After you close the last problem, use **Re-run failed jobs** in GitHub. The job stays red until that new review.
 
 You do not have to push to get past a blocking problem. [Reply to the finding](workflows.md#reply-to-a-finding), or tick **Dismiss** where it has a box.
 
@@ -426,7 +426,8 @@ When a daemon has capacity, rerun the workflow on the current commit.
 If branch protection requires the review job or the `pulld / review` check, leave this setting off.
 GitHub accepts a skipped job as a successful required check. A skipped review publishes no App check.
 
-For repositories using [the shared workflow](../../.github/workflows/pulld.yml), set the Actions variable `PULLD_SKIP_BOT_PRS` to `true`.
+The [shared workflow](../../.github/workflows/pulld.yml) requires an App ID from `PULLD_APP_ID` or the `app-id` input to skip reviews.
+If you use a GitHub App and reviews are optional, set the repository Actions variable `PULLD_SKIP_BOT_PRS` to `true`.
 The workflow checks who opened the pull request before assigning a runner.
 It skips automatic reviews for GitHub bots, even when a person pushes a change.
 Maintainers can still request a review in a comment.
