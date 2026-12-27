@@ -569,7 +569,7 @@ jobs:
           fi
           BWRAP_ARGS+=(--chdir "$INSTALL_TARGET" --)
           run_isolated() {
-            if [ "$BWRAP_AVAILABLE" = "true" ]; then
+            if [ "${BWRAP_AVAILABLE:-true}" != "false" ]; then
               env -i \
                 PATH="$PATH" \
                 HOME="/tmp/pulld-verify-home" \
@@ -748,7 +748,7 @@ jobs:
               mkdir -p "$(dirname "${STAGE_DEPS_DIR}/${rel_nm}")"
               # Copy to fresh inodes (breaking any hard links from STAGE_DIR) before mounting read-only during collection.
               cp -R -P --preserve=mode --no-preserve=links "$nm_dir" "${STAGE_DEPS_DIR}/${rel_nm}"
-              if [ "$BWRAP_AVAILABLE" = "true" ]; then
+              if [ "${BWRAP_AVAILABLE:-true}" != "false" ]; then
                 rm -rf "$nm_dir"
                 mkdir -p "$nm_dir"
               fi
@@ -1396,7 +1396,7 @@ jobs:
             let exitCode = 1
             try {
               let res
-              if (process.env.BWRAP_AVAILABLE === "true") {
+              if (process.env.BWRAP_AVAILABLE !== "false") {
                 res = spawnSync("bwrap", bwrapArgs, {
                   env: cleanEnv,
                   stdio: ["ignore", outFd, outFd],
