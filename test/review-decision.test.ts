@@ -1,5 +1,6 @@
+import type { ReviewResult } from '../src/core/result.ts'
 import { Buffer } from 'node:buffer'
-import { expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { formatResultMarker } from '../src/core/result.ts'
 import { resolvePullRequestReview } from '../src/index.ts'
 
@@ -67,6 +68,41 @@ it.each(['reviewing', 'blocked'] as const)('keeps distinct open problems from bo
   const decision = resolvePullRequestReview({ ...input, comments: [initial, later] })
   const problems = decision.status === 'completed' ? decision.problems : 'previousBlocker' in decision && decision.previousBlocker?.problems
   expect(problems && problems.map(item => item.summary).sort()).toEqual(['a', 'b'])
+})
+
+describe('a problem with verified proof of a fix', () => {
+  const open = { id: 'a'.repeat(64), summary: 'First', severity: 'high' as const, confidence: 99, state: 'open' as const }
+  const fixed = { ...open, state: 'fixed' as const, commit: revision.headSha, proofLine: 17 }
+  const other = { ...open, id: 'b'.repeat(64), summary: 'Second' }
+  const original = { result: 'blocked' as const, problems: [open] }
+
+  function overview(id: number, review: ReviewResult) {
+    const entry = comment(review.result, id, !review.partial)
+    return { ...entry, body: entry.body.replace(/<!-- pulld:result:.*$/, formatResultMarker(review)) }
+  }
+
+  const verified = overview(3, { result: 'blocked', problems: [fixed, other] })
+
+  it.each([false, true])('keeps a later verified fix when a duplicate still lists the problem (reversed: %s)', (reverse) => {
+    const comments = [overview(2, original), verified]
+    const decision = resolvePullRequestReview({ ...input, comments: reverse ? comments.reverse() : comments })
+    expect(decision).toMatchObject({ status: 'completed', verdict: 'blocked', problems: expect.arrayContaining([fixed, other]) })
+  })
+
+  it.each(['reviewing', 'delicate'] as const)('ignores old evidence repeated by a %s retry after a verified fix', (result) => {
+    const retry = overview(4, { result, ...(result === 'delicate' ? { partial: true } : {}), problems: [], previous: original })
+    expect(resolvePullRequestReview({ ...input, comments: [verified, retry] })).toMatchObject({
+      previousBlocker: { problems: expect.arrayContaining([fixed, other]) },
+    })
+  })
+
+  it('reopens a verified problem when a later partial review raises it again', () => {
+    const partial = overview(4, { ...original, partial: true })
+    expect(resolvePullRequestReview({ ...input, comments: [verified, partial] })).toMatchObject({
+      status: 'incomplete',
+      previousBlocker: { problems: expect.arrayContaining([open, other]) },
+    })
+  })
 })
 
 it('keeps a blocker across overlapping retries', () => {

@@ -1,7 +1,7 @@
 import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { TrustedStateAuthorOptions } from './publisher/types.ts'
 import type { ReviewVerdict } from './review-format.ts'
-import { blocksMerge, isFinished, readResultMarker } from './core/result.ts'
+import { blocksMerge, hasRequestWithoutFinding, isFinished, readResultMarker } from './core/result.ts'
 import { githubId, githubObject } from './github-auth.ts'
 import { isReviewAuthor } from './publisher/types.ts'
 import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, formatOverviewMarker, readFinishedReview, readReviewResult } from './review-format.ts'
@@ -41,23 +41,28 @@ interface Overview {
   updated_at?: unknown
 }
 
-/** Keep findings without inline threads. A duplicate comment cannot prove a fix. */
-function combineHistory(primary: ReviewResult | undefined, others: (ReviewResult | undefined)[]) {
-  if (!primary || !others.length)
+/**
+ * Read the newest observation of each problem first. Only use the previous
+ * results carried by retries to fill gaps in the actual reviews.
+ */
+function combineHistory(primary: ReviewResult, reviews: ReviewResult[]): ReviewResult {
+  if (reviews.length < 2)
     return primary
-  const problems = new Map(primary.problems.map(problem => [problem.id, problem]))
-  let lost = primary.lostBlockers ?? 0
-  for (const review of others) {
-    if (!review || review === primary)
-      continue
+  const problems = new Map<string, StoredProblem>()
+  let lost = 0
+  for (const review of reviews) {
     lost = Math.max(lost, review.lostBlockers ?? 0)
     for (const problem of review.problems) {
-      const known = problems.get(problem.id)
-      if (!known || (known.state !== 'open' && problem.state === 'open'))
+      if (!problems.has(problem.id))
         problems.set(problem.id, problem)
     }
   }
-  return { ...primary, problems: [...problems.values()], ...(lost ? { lostBlockers: lost } : {}) }
+  return {
+    ...primary,
+    problems: [...problems.values()],
+    ...(reviews.some(hasRequestWithoutFinding) ? { requestWithoutFinding: true } : {}),
+    ...(lost ? { lostBlockers: lost } : {}),
+  }
 }
 
 /**
@@ -107,8 +112,13 @@ export function selectOverview<T extends Overview>(comments: readonly T[], revis
   const blocking = blockers.find(item => item.finished?.result === 'dismiss') ?? blockers[0]
   const blocker = blocking?.comment
   const history = blocker ?? selected?.comment
-  const previous = blocking
-    ? combineHistory(blocking.finished, [selected?.finished, ...blockers.map(item => item.finished)])
+  // A partial review can raise a problem again. A progress update only
+  // repeats an older result, even when its comment was edited more recently.
+  const observations = attempts.flatMap(item => item.result?.partial ? [item.result] : [])
+  const remembered = evidence.flatMap(item =>
+    item.finished && (item === selected || blocksMerge(item.finished)) ? [item.finished] : [])
+  const previous = blocking?.finished
+    ? combineHistory(blocking.finished, [...observations, ...remembered])
     : selected?.finished
   return { selected: selected?.comment, current: selected?.current, conflict, blocker, history, previous }
 }

@@ -4,12 +4,12 @@ import { reviewForRevision } from '../src/action/review-status.ts'
 import { neutralizeGitHubMarkdown } from '../src/markdown-neutralize.ts'
 import { createSafeOutputsPublisher } from '../src/publisher.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from '../src/repo-policy.ts'
-import { readFinishedReview, readReviewResult, renderWorkingStatusComment } from '../src/review-format.ts'
+import { findingFingerprint, readFinishedReview, readReviewResult, renderCanonicalReviewComment, renderWorkingStatusComment } from '../src/review-format.ts'
 import { cleanSkipReason, readSkipLine } from '../src/skip-review.ts'
 import { ok } from '../src/types.ts'
 import { lintReviewText } from './fixtures/comment-lint.ts'
 import { createHistory } from './fixtures/history.ts'
-import { HEAD, reviewed, reviewPullRequest } from './fixtures/pull-request.ts'
+import { finding, HEAD, reviewed, reviewPullRequest } from './fixtures/pull-request.ts'
 
 const owner = { login: 'lead', type: 'User', association: 'OWNER' }
 const LINE = '[skip review] Only a version bump.'
@@ -103,6 +103,24 @@ describe('a pull request whose author asks for no review', () => {
     expect(readFinishedReview(seen.comment)).toMatchObject({ result: 'blocked', problems: [{ summary: 'Login check is skipped' }] })
     const again = await run({ earlier: { commit: OLD, blocks: true }, edit: () => seen.comment })
     expect(again).toMatchObject({ started: 0, check: 'failure', jobFails: true, labels: ['pulld:blocked'] })
+  })
+
+  it('keeps a separate request across a dismissal and two skipped reviews', async () => {
+    const earlier = { commit: OLD, blocks: true }
+    const dismissed = findingFingerprint(finding('Login check is skipped'))
+    const otherOverview = renderCanonicalReviewComment({
+      repository: 'acme/app',
+      prNumber: 7,
+      headSha: OLD,
+      reviewedBaseSha: 'b'.repeat(40),
+      baseRef: 'main',
+      findings: [],
+      changesRequested: true,
+    })
+    const first = await run({ earlier, dismissed, otherOverview })
+    expect(first).toMatchObject({ started: 0, check: 'failure', labels: ['pulld:blocked'] })
+    const second = await run({ earlier, dismissed, edit: () => first.comment })
+    expect(second).toMatchObject({ started: 0, check: 'failure', labels: ['pulld:blocked'] })
   })
 
   it('leaves the result of a commit that has a review already', async () => {

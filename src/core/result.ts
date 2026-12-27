@@ -52,6 +52,8 @@ export interface ReviewResult {
   omitted?: number
   /** How many of those must be fixed before a merge. Until somebody checks them, no later review is ready. */
   lostBlockers?: number
+  /** A separate review requested changes without naming a problem that a person can close. */
+  requestWithoutFinding?: true
   /** The last finished review, while a later run writes the comment or a partial review did not clear its blocker. */
   previous?: ReviewResult
 }
@@ -116,6 +118,12 @@ export function isFinished(review: ReviewResult): review is ReviewResult & { res
 
 export function blocksMerge(review: ReviewResult | undefined): boolean {
   return review?.result === 'blocked' || review?.result === 'dismiss'
+}
+
+/** Check each review before combining its findings with another review's. */
+export function hasRequestWithoutFinding(review: ReviewResult): boolean {
+  return review.result === 'blocked' && (review.requestWithoutFinding === true
+    || (!review.lostBlockers && !review.problems.some(problem => problem.state !== 'fixed' && isBlockingFinding(problem))))
 }
 
 // Plain base64 has no hyphen. A double hyphen can end an HTML comment.
@@ -211,6 +219,7 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
   const previous = isRecord(value.previous) ? parseResult({ ...value.previous, previous: undefined }) : undefined
   return {
     result: value.result as ReviewResultName,
+    ...(value.requestWithoutFinding === true ? { requestWithoutFinding: true } : {}),
     ...(value.partial === true ? { partial: true } : {}),
     ...(/^[a-f\d]{40}$/i.test(String(value.failedCommit)) ? { failedCommit: String(value.failedCommit) } : {}),
     ...(/^[a-f\d]{40}$/i.test(String(value.skippedCommit)) ? { skippedCommit: String(value.skippedCommit) } : {}),

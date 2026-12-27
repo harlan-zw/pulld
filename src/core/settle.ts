@@ -213,7 +213,7 @@ export function hasOpenBlocker({ review, problems, lostBlockers, dismissed }: {
   dismissed: ReadonlySet<string>
 }): boolean {
   // `dismiss` rejects the change as a whole, and no closed problem takes that back.
-  if (review?.result === 'dismiss' || lostBlockers > 0 || openProblems(problems, dismissed).some(isBlockingFinding))
+  if (review?.result === 'dismiss' || review?.requestWithoutFinding || lostBlockers > 0 || openProblems(problems, dismissed).some(isBlockingFinding))
     return true
   // A request for changes can come without a problem. Then there is nothing that a person could have closed.
   const blockers = (review?.problems ?? []).filter(problem => problem.state !== 'fixed' && isBlockingFinding(problem))
