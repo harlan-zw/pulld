@@ -1,4 +1,5 @@
 import type { ReviewFindingSeverity, SafeOutputProposal } from '../protocol.ts'
+import type { ReviewVerdict } from '../review-format.ts'
 import type { FollowedProblem } from './follow.ts'
 import { Buffer } from 'node:buffer'
 import { isBlockingFinding } from '../presets/scoring.ts'
@@ -109,7 +110,7 @@ const RISKS: ReadonlySet<unknown> = new Set(['Contained', 'Reviewable', 'Sensiti
 /** Room for the marker beside the visible text, in encoded characters. */
 export const MAX_MARKER_CHARS = 16_000
 
-export function isFinished(review: ReviewResult): boolean {
+export function isFinished(review: ReviewResult): review is ReviewResult & { result: ReviewVerdict } {
   return FINISHED.has(review.result)
 }
 

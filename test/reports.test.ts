@@ -194,6 +194,13 @@ describe('the report of one pull request', () => {
     expect(report({ comments: [old, current] }).answer).toBe('No problems found.')
   })
 
+  it('shows the open finding when a later partial attempt writes a separate comment', () => {
+    const partial = comment({ body: reviewBody({ result: 'delicate', partial: true, problems: [] }, { sha: undefined, text: words('partial') }), updatedAt: NOW })
+    const built = report({ comments: [partial, comment({ body: reviewBody() })] })
+    expect(titles(built, 'open')).toEqual(['Problem a'])
+    expect(built.covers).toBe('part')
+  })
+
   it('shows what was read, what was left out and the log, as plain text', () => {
     expect(report({ comments: [comment({ body: reviewBody({ result: 'delicate', partial: true, problems: [] }, { sha: undefined, text: words('partial') }) })] }).read)
       .toEqual([expect.stringMatching(/^Reviewed cd83b57, but only a part of it\. .+ Not read: pnpm-lock\.yaml, dist\/action\.mjs and 2 more\.$/)])

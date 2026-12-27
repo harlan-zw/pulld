@@ -13,6 +13,7 @@ import { isPartialReview } from '../partial-review.ts'
 import { evaluateMergeRiskFloor, isLockfilePath } from '../presets/merge-risk.ts'
 import { isBlockingFinding, resolvePullRequestValue } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
+import { reviewComments, selectOverview } from '../review-decision.ts'
 import {
   canonicalReview,
   extractFindingFingerprints,
@@ -20,7 +21,6 @@ import {
   extractReviewedSha,
   findingFingerprint,
   formatFindingMarker,
-  formatOverviewMarker,
   hasRepairLineage,
   isFixedThread,
   isListedFollowUpFinding,
@@ -40,7 +40,6 @@ import { isAuthorizedExistingPatchPr } from './patch.ts'
 import { renderReviewComment, reportReview } from './review-comment.ts'
 import {
   decorateBody,
-  isReviewAuthor,
   isTrustedBotAuthor,
   MAX_STATE_ISSUE_PAGES,
   normalizeBaseBranch,
@@ -147,7 +146,6 @@ export async function publishPostReview(
 ): Promise<Result<PublishedOutput, TaskFailure>> {
   const { options, repoPath, github, githubGraphql } = ctx
   const trustOptions = await ctx.resolveTrustOptions(signal)
-  const overviewMarker = formatOverviewMarker(proposal.prNumber)
   const baseBranch = options.baseRef ? normalizeBaseBranch(options.baseRef) : undefined
 
   const addedLines = options.diffText ? parseAddedDiffLines(options.diffText) : undefined
@@ -174,27 +172,14 @@ export async function publishPostReview(
   const dismissed = options.dismissedFingerprints
 
   // 1. Find existing bot-owned canonical PR overview comment (never overwrite a human comment).
-  let existingOverview: Record<string, unknown> | undefined
   const overviewSearch = await github.paginate(
     'comment',
     `${repoPath}/issues/${proposal.prNumber}/comments?per_page=100`,
-    {
-      maxPages: MAX_STATE_ISSUE_PAGES,
-      signal,
-      onPage: (items) => {
-        existingOverview = items
-          .map(githubObject)
-          .find(item =>
-            item !== null
-            && githubId(item.id)
-            && typeof item.body === 'string'
-            && item.body.trimStart().startsWith(overviewMarker)
-            && isReviewAuthor(item, trustOptions),
-          ) ?? undefined
-        return existingOverview === undefined
-      },
-    },
+    { maxPages: MAX_STATE_ISSUE_PAGES, signal },
   )
+  const overviews = overviewSearch._tag === 'Ok' ? reviewComments(overviewSearch.value.items, proposal.prNumber, trustOptions) : []
+  const { history } = selectOverview(overviews, { headSha: options.headSha, baseRef: baseBranch, baseSha: options.reviewedBaseSha })
+  const existingOverview = history?.raw
 
   const threads = await readReviewThreads((query, variables) => githubGraphql('review', query, variables, signal), { owner: ctx.owner, name: ctx.name, number: proposal.prNumber })
   const previous = readFinishedReview(String(existingOverview?.body ?? ''))

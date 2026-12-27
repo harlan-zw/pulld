@@ -55,7 +55,7 @@ async function scan(body: string, mode = '') {
         if (mode === 'invalid comment')
           return Response.json([comment, { id: 52, user: comment.user }])
         if (mode === 'pages' && page === 1)
-          return next(Array.from({ length: 50 }, (_, i) => ({ ...comment, id: i + 1, body: review.replace('V75', 'V0') })))
+          return next(Array.from({ length: 50 }, (_, i) => ({ ...comment, id: i + 1, body: review.replace(head.sha, 'f'.repeat(40)).replace('V75', 'V0') })))
         if (mode === 'limit')
           return next([comment])
         return Response.json(body ? [comment] : [])
@@ -168,6 +168,12 @@ describe('fleet evidence', () => {
     const result = await scan(review, 'partial')
     expect(result.needsYouPrs).toHaveLength(1)
     expect(result.body.split('#31')[0]).toMatch(/partial scan/i)
+  })
+
+  it('reports competing verdicts about the same revision', async () => {
+    const result = await scan(ready, 'replaced')
+    expect(result.body).toContain('Reviews disagree')
+    expect(result.needsYouPrs).toEqual([])
   })
 
   it('uses PR 31, the later file and comment 51', async () => {

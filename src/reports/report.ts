@@ -6,6 +6,7 @@ import { linkMergedChanges } from '../outcomes.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { isTrustedStateAuthor } from '../publisher/types.ts'
 import { formatCliReviewMarker } from '../pull-request-comment.ts'
+import { selectOverview } from '../review-decision.ts'
 import { describeLostBlockers, extractReviewedSha, findingLocation, formatOverviewMarker, plural, readDismissedMarker, readFinishedReview, readReviewResult, sanitizeHttpsUrl } from '../review-format.ts'
 
 /** One pull request, as GitHub describes it. */
@@ -16,6 +17,8 @@ export interface PullRequestFacts {
   state: 'open' | 'merged' | 'closed'
   draft: boolean
   headSha: string
+  baseRef?: string
+  baseSha?: string
   mergeCommitSha: string
   createdAt: string
   updatedAt: string
@@ -160,6 +163,7 @@ function isReviewOf(body: unknown, number: number): body is string {
 }
 
 interface FoundReview {
+  conflict: boolean
   body: string
   /** What the comment says now. */
   now: ReviewResult | undefined
@@ -189,9 +193,18 @@ function findReview(pull: PullRequestFacts, trust: ReportTrust): FoundReview | u
     // Nobody counts the fixed problems that leave a full marker first.
     const isFull = hidden.some(line => line.length > MAX_MARKER_CHARS * 0.9)
     const isWhole = isStored && finished !== undefined && !finished.omitted && !finished.lostBlockers && !isFull
-    return [{ body, now: readReviewResult(body), finished, reviewedSha, covers, isStored, isWhole, dismissed, url: githubUrl(comment.html_url), updatedAt: String(comment.updated_at) }]
+    return [{ body, now: readReviewResult(body), finished, reviewedSha, covers, isStored, isWhole, dismissed, url: githubUrl(comment.html_url), id: comment.id, updated_at: comment.updated_at }]
   })
-  return reviews.toSorted((a, b) => Number(b.covers === 'newest') - Number(a.covers === 'newest') || b.updatedAt.localeCompare(a.updatedAt))[0]
+  const { selected, conflict, blocker } = selectOverview(reviews, pull)
+  if (!selected)
+    return
+  const earlier = blocker?.finished
+  if (!earlier || blocker === selected)
+    return { ...selected, conflict }
+  const latest = selected.finished?.problems ?? []
+  const ids = new Set(latest.map(problem => problem.id))
+  const problems = [...latest, ...earlier.problems.filter(problem => !ids.has(problem.id))]
+  return { ...selected, conflict, finished: { ...earlier, problems } }
 }
 
 /** The page opens no other site. */
@@ -235,7 +248,9 @@ function describeOlderResult({ result, problems, lostBlockers = 0 }: ReviewResul
 
 const OLDER_TONES: Partial<Record<ReviewResultName, Tone>> = { ready: 'clear', review: 'look', delicate: 'look', blocked: 'problems', dismiss: 'problems' }
 
-function readAnswer({ body, now, isStored }: FoundReview): { answer: string, tone: Tone } {
+function readAnswer({ body, now, isStored, conflict }: FoundReview): { answer: string, tone: Tone } {
+  if (conflict)
+    return { answer: 'Reviews disagree about this revision. Check the findings.', tone: 'problems' }
   const first = body.trimStart().split(/\r?\n/).find(line => !/^<!-- pulld:[^>]+ -->$/.test(line.trim())) ?? ''
   const [, dot = '', words = ''] = /^(\S+) \*\*(.+?)\*\*/.exec(first) ?? []
   if (isStored && words)

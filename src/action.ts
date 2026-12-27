@@ -3229,11 +3229,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   /** Set when this review reads only what is new since the last one. */
   let newLines: { last: CoveredReview, change: ChangeSince } | undefined
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
-    const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper)
+    const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper, {
+      headSha: options.headSha,
+      baseRef: effectivePolicyBaseBranch,
+      baseSha: verifiedPrBaseSha ?? verifiedPolicyBaseSha,
+    })
     let existingOverview: { id: number, body: string } | null = null
     if (inspectedRes._tag === 'Ok') {
-      existingOverview = inspectedRes.value.overview
-      if (inspectedRes.value.truncated)
+      existingOverview = inspectedRes.value.history ?? null
+      if (inspectedRes.value.truncated || inspectedRes.value.conflict)
         priorOverviewLookupFailed = true
     }
     else {

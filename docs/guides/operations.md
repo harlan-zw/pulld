@@ -2,6 +2,38 @@
 
 Pulldemon splits operation across three stateless or lightweight components: GitHub Actions (job dispatch and safe publication), your Cloudflare Durable Object relay (OIDC auth and WebSocket queue), and your self-hosted daemon (`pulld start` inside Bubblewrap or Docker).
 
+## Read a review without starting another one
+
+An editor or local script can read an existing review with `resolvePullRequestReview`.
+Pass the current pull request and its issue comments from GitHub’s REST API.
+Read every page. Set `complete` to false if a page failed or more pages remain.
+Use the configured GitHub App ID. For GitHub Actions, pass `trust: {}`.
+
+```ts
+import { resolvePullRequestReview } from 'pulldemon'
+
+const decision = resolvePullRequestReview({
+  prNumber: pull.number,
+  headSha: pull.head.sha,
+  baseRef: pull.base.ref,
+  baseSha: pull.base.sha,
+  comments,
+  complete,
+  trust: { appId: reviewAppId },
+})
+
+if (decision.status === 'completed')
+  console.log(decision.verdict, decision.problems)
+else
+  console.log(decision.status)
+```
+
+Only a completed review of this revision has a verdict.
+For `review` or `delicate`, ask a maintainer to read the change.
+A failed retry can carry a `previousBlocker`. It still needs attention.
+If trusted reviews disagree, the result is `unverified`.
+Read the revision again before acting. Check CI and merge requirements separately.
+
 ## Read a review result in GitHub Actions
 
 A successful job can skip review. Use the outputs from the [composite action](../../action.yml) or [reusable workflow](../../.github/workflows/pulld.yml).

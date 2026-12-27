@@ -11,7 +11,8 @@ import { blocksMerge, readDecisionMarker, readProblemMarker } from '../core/resu
 import { endRequest } from '../core/settle.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
-import { cleanFindingSummary, extractFindingFingerprints, findingFingerprint, formatOverviewMarker, isFixedThread, numberId, problemId, readDismissedMarker, readVisibleFindingStatus } from '../review-format.ts'
+import { reviewComments, selectOverview } from '../review-decision.ts'
+import { cleanFindingSummary, extractFindingFingerprints, findingFingerprint, isFixedThread, numberId, problemId, readDismissedMarker, readVisibleFindingStatus } from '../review-format.ts'
 import { isOwnAuthor, isReviewAuthor, isTrustedBotAuthor, isUnsafeRawDiffPath, MAX_STATE_ISSUE_PAGES } from './types.ts'
 
 const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
@@ -92,10 +93,7 @@ export async function readEarlierComment(
   prNumber: number,
   trustOptions: TrustedStateAuthorOptions,
 ): Promise<{ id: number | undefined, body: string | undefined, own: Record<string, unknown>[] } | undefined> {
-  const marker = formatOverviewMarker(prNumber)
   const own: Record<string, unknown>[] = []
-  let id: number | undefined
-  let body: string | undefined
   const listed = await github.paginate('comment', `${repoPath}/issues/${prNumber}/comments?per_page=100`, {
     maxPages: MAX_STATE_ISSUE_PAGES,
     onPage: (items) => {
@@ -103,12 +101,13 @@ export async function readEarlierComment(
         if (typeof item?.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
           continue
         own.push(item)
-        if (body === undefined && isReviewAuthor(item, trustOptions) && item.body.trimStart().startsWith(marker))
-          ({ id, body } = { id: githubId(item.id) ? item.id : undefined, body: item.body })
       }
     },
   })
-  return listed._tag === 'Ok' ? { id, body, own } : undefined
+  if (listed._tag === 'Err' || listed.value.truncated)
+    return
+  const { selected } = selectOverview(reviewComments(own, prNumber, trustOptions), {})
+  return { id: selected?.id, body: selected?.body, own }
 }
 
 export function nodesOf(connection: unknown): Record<string, unknown>[] {

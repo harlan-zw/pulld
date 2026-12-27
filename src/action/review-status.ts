@@ -3,10 +3,10 @@ import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import type { RequiredContextsRead } from './router.ts'
 import { isOwnCheck, isOwnFailure, leaveOutOptional, reportChecks } from '../core/checks.ts'
-import { blocksMerge } from '../core/result.ts'
 import { githubObject } from '../github-auth.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
-import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, readReviewResult } from '../review-format.ts'
+import { revisionVerdict } from '../review-decision.ts'
+import { readReviewResult } from '../review-format.ts'
 import { computeHeadCiAssessment } from './router.ts'
 import { fetchHeadCiEvidence, fetchRequiredContexts, inspectBotPrComments } from './state.ts'
 
@@ -142,17 +142,10 @@ async function readVerdict(source: StatusRequest, revision: Revision, body: stri
 export function reviewForRevision(body: string, revision: Pick<Revision, 'headSha' | 'base' | 'baseSha'>) {
   if (revision.headSha && readReviewResult(body)?.skippedCommit === revision.headSha)
     return readReviewResult(body)?.skippedFor === 'docs' ? 'skipped, because only documentation changed' : 'skipped by the author'
-  const headSha = extractReviewedSha(body)
-  const baseSha = extractReviewedBaseSha(body)
-  const base = extractReviewedBaseRef(body)
-  if (!headSha || !baseSha || !base || !revision.headSha || !revision.baseSha || !revision.base)
-    return 'incomplete'
-  if (headSha !== revision.headSha || base !== revision.base || baseSha !== revision.baseSha)
-    return 'stale'
-  const review = readReviewResult(body)
-  if (blocksMerge(review))
-    return review?.result === 'dismiss' ? 'Dismissal recommended' : 'Blocked'
-  return review?.result === 'ready' ? 'Ready' : review?.result === 'review' ? 'Review' : review?.result === 'delicate' ? 'Delicate' : 'incomplete'
+  const verdict = revisionVerdict(body, { headSha: revision.headSha, baseRef: revision.base, baseSha: revision.baseSha })
+  if (typeof verdict === 'string')
+    return verdict
+  return ({ ready: 'Ready', review: 'Review', delicate: 'Delicate', dismiss: 'Dismissal recommended', blocked: 'Blocked' } as const)[verdict.result]
 }
 
 function nextStep(review: string, ci: CiStatus) {
@@ -183,8 +176,8 @@ export async function readPullRequestStatus(source: StatusRequest): Promise<stri
   if (!revision)
     return 'Could not verify an open pull request. Check the pull request and read access.'
   const { headSha, base, mergeSha } = revision
-  const comments = await inspectBotPrComments(repoPath, prNumber, trust, github)
-  const overview = comments._tag === 'Ok' && !comments.value.truncated ? comments.value.overview : undefined
+  const comments = await inspectBotPrComments(repoPath, prNumber, trust, github, { headSha, baseRef: base, baseSha: revision.baseSha })
+  const overview = comments._tag === 'Ok' && !comments.value.truncated && !comments.value.conflict ? comments.value.overview : undefined
   const working = overview && workingRun(overview.body)
   const { ci, head } = await readReviewCi({ ...source, headSha }, base, mergeSha, undefined, working?.url)
   const review = overview ? await readVerdict(source, revision, overview.body, head) : overview === null ? 'unavailable' : 'unverified'
@@ -198,6 +191,8 @@ export async function readPullRequestStatus(source: StatusRequest): Promise<stri
   const fresh = await readRevision(source)
   if (!fresh || fresh.headSha !== headSha || fresh.base !== base || fresh.baseSha !== revision.baseSha || fresh.mergeSha !== mergeSha)
     return changed
+  if (overview && comments._tag === 'Ok' && comments.value.blocker && !['Ready', 'Review', 'Delicate', 'Blocked'].includes(review))
+    return `\`${headSha.slice(0, 7)}\` · Review: ${review} · CI: ${ci}\n\nThe earlier review still blocks the merge. Check its findings.`
   const verdict = review === 'Review' ? 'maintainer needed' : review
   return [`\`${headSha.slice(0, 7)}\` · Review: ${verdict} · CI: ${ci}`, '', nextStep(review, ci)].join('\n')
 }

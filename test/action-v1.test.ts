@@ -2269,6 +2269,7 @@ describe('pulld action v1', () => {
     ['pending', 'CI: pending', 'Wait for CI'],
     ['missing', 'CI: missing', 'Check that CI ran'],
     ['unreadable', 'CI: unverified', 'Check read access'],
+    ['duplicate overviews', 'Review: Blocked', 'Address the findings'],
     ['blocked', 'Review: Blocked', 'Address the findings'],
     ['manual', 'Review: maintainer needed', 'Ask a maintainer'],
     ['old base', 'Review: stale', '@pulld review'],
@@ -2297,7 +2298,7 @@ describe('pulld action v1', () => {
           baseRef: base.ref,
           reviewedBaseSha: scenario === 'old base' ? merge : base.sha,
           findings: [],
-          changesRequested: scenario === 'blocked',
+          changesRequested: scenario === 'blocked' || scenario === 'duplicate overviews',
           ...(scenario === 'manual' ? { riskFlag: { kind: 'review', label: 'needs human review', reason: 'Check this change.' } as const } : {}),
         })
     const split = scenario === 'review app' || scenario === 'different app'
@@ -2335,8 +2336,14 @@ describe('pulld action v1', () => {
           reads++
           return Response.json({ state: 'open', head: { sha: scenario === 'raced' && reads > 1 ? merge : sha }, base, merge_commit_sha: merge })
         }
+        if (path === '/issues/47/comments' && scenario === 'duplicate overviews') {
+          const offline = renderWorkingStatusComment({ ...review, runUrl, status: { result: 'waiting', state: 'busy' } })
+          return Response.json([{ ...comment, id: 90, body: offline, updated_at: '2026-01-02T01:00:00Z' }, { ...comment, updated_at: '2026-01-02T01:03:00Z' }])
+        }
         if (path === '/issues/47/comments')
           return Response.json([comment])
+        if (path === '/issues/comments/90' && scenario === 'duplicate overviews')
+          return Response.json({ ...comment, id: 90, body: renderWorkingStatusComment({ ...review, runUrl, status: { result: 'waiting', state: 'busy' } }) })
         if (path === '/issues/comments/91')
           return Response.json(scenario === 'replaced' ? { ...comment, body: 'changed' } : comment)
         if (path === '/actions/runs/123') {

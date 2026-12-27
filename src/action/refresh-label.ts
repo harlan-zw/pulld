@@ -87,8 +87,8 @@ export async function refreshReviewLabel(
     || typeof base.sha !== 'string' || !/^[a-f\d]{40}$/i.test(base.sha)) {
     return skip(`PR #${prNumber} has no settled label for this CI run.`)
   }
-  const comments = await inspectBotPrComments(repoPath, prNumber, trust, github)
-  const overview = comments._tag === 'Ok' && !comments.value.truncated && comments.value.overview
+  const comments = await inspectBotPrComments(repoPath, prNumber, trust, github, { headSha, baseRef: base.ref, baseSha: base.sha })
+  const overview = comments._tag === 'Ok' && !comments.value.truncated && !comments.value.conflict && comments.value.overview
   if (!overview || extractReviewedSha(overview.body) !== headSha
     || extractReviewedBaseRef(overview.body) !== base.ref || extractReviewedBaseSha(overview.body) !== base.sha) {
     return skip(`No verified review matches the current head and base of PR #${prNumber}.`)
