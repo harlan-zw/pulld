@@ -532,6 +532,8 @@ export type DaemonToRelayFrame
     reason: 'draining' | 'at_capacity'
     /** Optional lane that is at capacity so the relay backs off only that lane. */
     lane?: ExecutionLane
+    /** Other jobs in this lane can still run on this daemon. */
+    jobOnly?: true
   }
   | {
     _tag: 'DaemonEvent'
@@ -1977,10 +1979,13 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         return err({ _tag: 'Configuration', message: 'Invalid DaemonJobRejected reason.' })
       if (raw.lane !== undefined && (typeof raw.lane !== 'string' || !VALID_EXECUTION_LANES.has(raw.lane as ExecutionLane)))
         return err({ _tag: 'Configuration', message: 'Invalid DaemonJobRejected lane.' })
+      if (raw.jobOnly !== undefined && (raw.jobOnly !== true || raw.reason !== 'at_capacity'))
+        return err({ _tag: 'Configuration', message: 'Only a capacity rejection can defer a single job.' })
       return ok({
         _tag: 'DaemonJobRejected',
         jobId: raw.jobId,
         reason: raw.reason,
+        ...(raw.jobOnly ? { jobOnly: true } : {}),
         ...(raw.lane !== undefined ? { lane: raw.lane as ExecutionLane } : {}),
       })
     }

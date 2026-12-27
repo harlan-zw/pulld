@@ -2982,6 +2982,20 @@ describe('cloudflare DO Relay v1', () => {
     expect(daemon.frames().filter(f => f._tag === 'JobAssign')).toHaveLength(0)
   })
 
+  it('keeps the last slot free for Claude when only the Codex job must wait', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-shared-login',
+      maxConcurrency: 1,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true }, { kind: 'claude', id: 'claude', ready: true }],
+    })
+    const first = makeJobSpec({ id: 'job_pinned_codex', backend: 'codex' })
+    await submitJob(h, first)
+    await submitJob(h, makeJobSpec({ id: 'job_pinned_claude', backend: 'claude' }))
+    await daemon.send({ _tag: 'DaemonJobRejected', jobId: first.id, reason: 'at_capacity', lane: 'review', jobOnly: true })
+    expect(daemon.frames().filter(f => f._tag === 'JobAssign').map(f => f.job.id)).toEqual([first.id, 'job_pinned_claude'])
+  })
+
   it('prevents a full patch lane from starving queued review jobs via laneLimits and per-lane at_capacity backoff', async () => {
     // 1. Proactive laneLimits advertised in DaemonHello: 1 running patch job + 1 queued patch job must NOT starve a queued review job.
     const h1 = await createRelayHarness()
