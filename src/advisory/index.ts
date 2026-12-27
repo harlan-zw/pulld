@@ -330,11 +330,10 @@ function extractRepoContext(payload: Record<string, unknown>): {
   }
 }
 
-function isBotSender(payload: Record<string, unknown>): boolean {
-  const sender = asObj(payload.sender)
-  const senderType = asNonEmptyString(sender?.type)?.toLowerCase()
-  const senderLogin = asNonEmptyString(sender?.login)?.toLowerCase() ?? ''
-  return senderType === 'bot' || senderLogin.endsWith('[bot]')
+function isBotAccount(value: unknown): boolean {
+  const user = asObj(value)
+  return asNonEmptyString(user?.type)?.toLowerCase() === 'bot'
+    || /\[bot\]$/i.test(asNonEmptyString(user?.login) ?? '')
 }
 
 function extractSenderLogin(payload: Record<string, unknown>): string | undefined {
@@ -423,7 +422,10 @@ export function classifyWebhookEvent(input: ClassifyWebhookEventInput): Classifi
       if (pr.draft === true)
         return { _tag: 'Ignore', reason: 'Draft pull request.' }
 
-      if (isBotSender(payload))
+      if (isBotAccount(pr.user))
+        return { _tag: 'Ignore', reason: 'A bot opened this pull request.' }
+
+      if (isBotAccount(payload.sender))
         return { _tag: 'Ignore', reason: 'Bot-authored pull_request event ignored to prevent loops.' }
 
       const headObj = asObj(pr.head)
@@ -460,7 +462,7 @@ export function classifyWebhookEvent(input: ClassifyWebhookEventInput): Classifi
     }
 
     case 'issue_comment': {
-      if (isBotSender(payload))
+      if (isBotAccount(payload.sender))
         return { _tag: 'Ignore', reason: 'Bot-authored issue_comment ignored to prevent loops.' }
 
       const comment = asObj(payload.comment)
@@ -527,7 +529,7 @@ export function classifyWebhookEvent(input: ClassifyWebhookEventInput): Classifi
     case 'pull_request_review_comment': {
       if (action !== 'created')
         return { _tag: 'Ignore', reason: `Ignored pull_request_review_comment action "${action}".` }
-      if (isBotSender(payload))
+      if (isBotAccount(payload.sender))
         return { _tag: 'Ignore', reason: 'Bot-authored review comment ignored to prevent loops.' }
 
       const comment = asObj(payload.comment)
@@ -567,7 +569,7 @@ export function classifyWebhookEvent(input: ClassifyWebhookEventInput): Classifi
     }
 
     case 'issues': {
-      if (isBotSender(payload))
+      if (isBotAccount(payload.sender))
         return { _tag: 'Ignore', reason: 'Bot-authored issue event ignored to prevent loops.' }
 
       const issue = asObj(payload.issue)

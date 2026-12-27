@@ -127,12 +127,21 @@ describe('the GitHub App route', () => {
     const app = { login: 'acme-agent[bot]', type: 'Bot' }
     const byApp = (action: string, extra: JsonObject = {}) => ({ ...issue(action, 'CONTRIBUTOR', { sender: person('maintainer'), ...extra }), issue: { number: 7, title: 'Broken', body: 'Words', user: app, author_association: 'CONTRIBUTOR' } })
     const permissions = { maintainer: 'write' }
-    const left = { skipped: 'OutsideAuthor', writes: [], reason: expect.stringContaining('acme-agent[bot]') }
     // It starts nothing by itself. With the label, the job has no write tools.
     expect(await delivery('issues', byApp('opened'), { permissions })).toBeUndefined()
     expect(await delivery('issues', byApp('labeled', { label: { name: 'pulld:triage' } }), { permissions })).toMatchObject({ trustTier: 'untrusted', allowedOutputs: ['triage_issue', 'comment'] })
     const change = fork('CONTRIBUTOR')
-    expect(await delivery('pull_request', { ...change, pull_request: { ...change.pull_request, user: app } }, { permissions })).toEqual(left)
+    expect(await delivery('pull_request', { ...change, pull_request: { ...change.pull_request, user: app } }, { permissions })).toBeUndefined()
+  })
+
+  it.each([{ login: 'release-app', type: 'Bot' }, { login: 'dependabot[bot]', type: 'User' }])('ignores a human push to a pull request by $login', async (user) => {
+    const { pull_request } = fork('MEMBER')
+    const event = {
+      action: 'synchronize',
+      sender: person('maintainer'),
+      pull_request: { ...pull_request, user, head: { sha: head, repo: { full_name: 'acme/app' } } },
+    }
+    expect(await delivery('pull_request', event, { policy: 'outsideAuthors: true\n' })).toBeUndefined()
   })
 
   it('names the login and the way in, and never repeats words by the author', async () => {

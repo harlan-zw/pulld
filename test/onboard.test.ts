@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import { runActionFromEnv } from '../src/action.ts'
@@ -11,6 +12,7 @@ import { runCli } from '../src/cli.ts'
 import { generateE2eeKeyPair, loadOrCreateE2eeKeyPair, resolveDefaultE2eeKeyPath } from '../src/crypto.ts'
 import {
   buildMonitorsWorkflowTemplate,
+  buildWorkflowTemplate,
   BUILTIN_ONBOARD_MONITORS,
   runOnboardRepo,
 } from '../src/onboard.ts'
@@ -26,6 +28,43 @@ afterEach(async () => {
 })
 
 describe('repository reviews', () => {
+  it('skips bot pull requests before allocating a runner, even when a person pushes', async () => {
+    const file = async (path: string) => parseYaml(await readFile(join(REPO_ROOT, path), 'utf8')).jobs
+    const plan = await runOnboardRepo({
+      repo: 'alice/demo',
+      relayUrl: 'https://relay.pulld.dev',
+      reviewOnly: true,
+      publicKey: generateE2eeKeyPair().publicKey,
+      dryRun: true,
+    })
+    if (plan._tag === 'Err')
+      throw new Error(plan.error.message)
+    const jobs = {
+      shared: (await file('.github/workflows/pulld.yml')).pulld,
+      caller: (await file('.github/workflows/pulld-review.yml')).review,
+      publisher: (await file('.github/workflows/pulld-commands.yml')).base,
+      standard: parseYaml(buildWorkflowTemplate()).jobs.pulld,
+      reviewOnly: parseYaml(plan.value.plannedFiles[0]!.content).jobs.pulld,
+      example: (await file('examples/workflows/pulld.yml')).pulld,
+      reviewExample: (await file('examples/workflows/pulld-review.yml')).review,
+    }
+    for (const [name, job] of Object.entries(jobs)) {
+      const expression = new Parser(new Lexer(job.if).lex().tokens, ['github', 'inputs', 'vars'], []).parse()
+      const runs = (user: { login: string, type?: string }, sender = { type: 'User' }) => {
+        const pull = { user, draft: false, head: { repo: { full_name: 'alice/demo' } }, base: { ref: 'main' } }
+        const context = {
+          github: { repository: 'alice/demo', event_name: name === 'publisher' ? 'pull_request_target' : 'pull_request', event: { action: 'synchronize', sender, pull_request: pull } },
+          inputs: {},
+          vars: { PULLD_RELAY_URL: 'https://relay.pulld.dev', PULLD_REVIEW_APP_ID: name === 'publisher' ? '123' : '' },
+        }
+        return new Evaluator(expression, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString()
+      }
+      expect.soft(runs({ login: 'automation', type: 'Bot' }), name).toBe('false')
+      expect.soft(runs({ login: 'dependabot[bot]' }), name).toBe('false')
+      expect.soft(runs({ login: 'alice', type: 'User' }, { type: 'Bot' }), name).toBe('true')
+    }
+  })
+
   it('separates pull request code from the App publisher', async () => {
     const load = async (file: string) => parseYaml(await readFile(join(REPO_ROOT, '.github', 'workflows', file), 'utf8'))
     const automation = await load('pulld-review.yml')

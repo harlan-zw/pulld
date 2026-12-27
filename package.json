@@ -93,6 +93,7 @@
     "yaml": "2.9.1"
   },
   "devDependencies": {
+    "@actions/expressions": "0.3.62",
     "@antfu/eslint-config": "9.5.1",
     "@types/node": "26.6.5",
     "eslint": "10.12.0",
