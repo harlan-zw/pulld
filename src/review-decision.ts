@@ -61,13 +61,16 @@ export function selectOverview<T extends Overview>(comments: readonly T[], revis
   const current = candidates.filter(item => item.current)
   const conflict = new Set(current.map(item => item.result?.result)).size > 1
   const verified = current.find(item => blocksMerge(item.result)) ?? current[0]
-  const latest = candidates[0]
-  const newerAttempt = latest && !latest.head && latest.time > (verified?.time ?? 0)
-  const selected = verified && !newerAttempt ? verified : latest
-  const previous = candidates.find(item => item.finished && (!item.finished.partial || blocksMerge(item.finished)))
+  // Progress comments can carry the last reviewed SHA and findings. Only a
+  // completed review of another commit can safely be ignored as stale.
+  const attempt = candidates.find(item => !item.head || !item.result || !isFinished(item.result) || item.result.partial)
+  const selected = verified && attempt && attempt.time > verified.time ? attempt : verified ?? candidates[0]
+  const previous = selected?.finished && (!selected.finished.partial || blocksMerge(selected.finished))
+    ? selected
+    : verified ?? candidates.find(item => item.finished && (!item.finished.partial || blocksMerge(item.finished)))
   const blocker = blocksMerge(previous?.finished) ? previous?.comment : undefined
   const history = blocker && (!selected?.finished || selected.finished.partial) ? blocker : selected?.comment
-  return { selected: selected?.comment, conflict, blocker, history }
+  return { selected: selected?.comment, current: selected?.current, conflict, blocker, history }
 }
 
 export function reviewComments(comments: readonly unknown[], number: number, trust: TrustedStateAuthorOptions) {

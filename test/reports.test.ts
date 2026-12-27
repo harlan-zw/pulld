@@ -118,6 +118,16 @@ describe('which comments count', () => {
     expect(buildRepositoryReport(facts(pulls), { ...TRUST, botName: 'review-app[bot]' })).toMatchObject({ pulls: [{ number: 7 }], otherApps: [] })
   })
 
+  it('shows a trusted CLI blocker that disagrees with the App on the same base', () => {
+    const withBase = (body: string) => body.replace(formatReviewedShaMarker(HEAD), `${formatReviewedShaMarker(HEAD)}\n<!-- pulld:reviewed-base-sha:${OLDER} -->\n<!-- pulld:reviewed-base:main -->`)
+    const ready = withBase(reviewBody({ result: 'ready', problems: [] }, { text: words('clean') }))
+    const cli = withBase(reviewBody()).replace(formatOverviewMarker(7), '<!-- pulld:cli-review:pr-7 -->')
+    const comments = [comment({ body: ready }), comment({ body: cli, login: 'ana', type: 'User', association: 'OWNER', updatedAt: NOW })]
+    const built = report({ baseSha: OLDER, baseRef: 'main', comments })
+    expect(built.tone).toBe('problems')
+    expect(titles(built, 'open')).toEqual(['Problem a'])
+  })
+
   it('reads the comment of a person who can push, as pulldemon review --post writes it', () => {
     const body = reviewBody().replace(formatOverviewMarker(7), '<!-- pulld:cli-review:pr-7 -->')
     expect(report({ comments: [comment({ body, login: 'ana', type: 'User', association: 'OWNER' })] }).answer).toBe('Fix 1 problem before you merge.')

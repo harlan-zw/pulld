@@ -7,7 +7,8 @@ import { describeFollowedCheck, openProblemMark } from '../action/show-ending.ts
 import { endReview } from '../core/ending.ts'
 import { hasOpenBlocker } from '../core/settle.ts'
 import { githubObject } from '../github-auth.ts'
-import { readFinishedReview } from '../review-format.ts'
+import { reviewComments, selectOverview } from '../review-decision.ts'
+import { extractReviewedBaseSha, readFinishedReview, readReviewResult } from '../review-format.ts'
 import { err, ok } from '../types.ts'
 import { readClosed, readEarlierComment, readReviewThreads, recallProblems } from './earlier.ts'
 
@@ -47,6 +48,16 @@ export async function followOpenProblems({ github, graphql, appAuth, repoPath, o
   const [comment, threads] = await Promise.all([readEarlierComment(github, repoPath, prNumber, trustOptions), readReviewThreads(graphql, { owner, name, number: prNumber })])
   if (!comment || !threads)
     return err({ _tag: 'Transient', message: 'GitHub did not show the last review, so the review check stays as it is.' })
+  // A second overview can hold an open problem without a thread. Only a
+  // fresh review can reconcile it. Actions can omit the policy base SHA.
+  const entries = reviewComments(comment.own, prNumber, trustOptions)
+  const base = githubObject(githubObject(pull.value.data)?.base)
+  const baseSha = extractReviewedBaseSha(comment.body ?? '')
+  const { current } = selectOverview(entries, { headSha, baseRef: String(base?.ref ?? ''), baseSha })
+  const attempt = readReviewResult(comment.body ?? '')
+  const skipped = attempt?.result === 'skipped' && attempt.skippedCommit === headSha
+  if (!isOpenedAgain && (entries.length !== 1 || (!current && !skipped) || !base?.ref || (baseSha && baseSha !== base.sha)))
+    return ok(undefined)
   const review = readFinishedReview(comment.body ?? '')
   // Only our comment knows each problem. Without it, a problem without a thread can still be open.
   if (!review && !isOpenedAgain)

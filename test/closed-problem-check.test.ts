@@ -42,6 +42,18 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
       expect(github.state.jobFails).toBe(true)
   })
 
+  it.each(['stale', 'conflicting'])('keeps the check red when a second overview is %s and a problem remains', async (kind) => {
+    const github = threadGitHub(route)
+    github.state.changed = ['src/a.ts', 'src/b.ts', 'test/a.test.ts']
+    github.state.outsideDiff = ['src/b.ts']
+    const { threads: [thread] } = await github.review({ findings: [fees, loop] })
+    expect(github.state.comments).toHaveLength(1)
+    const ready = (await start({ findings: [] })).github.overview()
+    github.note(kind === 'stale' ? ready.replace(github.state.head, 'd'.repeat(40)) : ready)
+    await github.reply(thread!, 'On purpose.', { decision: 'on purpose' })
+    expect(shown(github).color).toBe('red')
+  })
+
   describe.each(closings)('when a person %s', (_, close) => {
     it('is no longer red, without a new review', async () => {
       const { github, thread } = await start()

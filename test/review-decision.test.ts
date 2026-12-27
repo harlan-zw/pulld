@@ -25,6 +25,16 @@ it.each([[waiting, blocked], [blocked, waiting]])('uses the completed review reg
   expect(resolvePullRequestReview({ ...input, comments: [a, b] })).toMatchObject({ status: 'completed', verdict: 'blocked', commentId: 3 })
 })
 
+it('keeps a blocker when a retry carries a retained SHA', () => {
+  const retry = comment('reviewing', 5)
+  const marker = Buffer.from(JSON.stringify({ result: 'reviewing', problems: [], previous: { result: 'blocked', problems: [] } })).toString('base64')
+  retry.body = retry.body.replace(/pulld:result:v1:\S+/, `pulld:result:v1:${marker}`)
+  expect(resolvePullRequestReview({ ...input, comments: [ready, retry] })).toMatchObject({
+    status: 'reviewing',
+    previousBlocker: { commentId: 5, verdict: 'blocked' },
+  })
+})
+
 it('keeps a blocker when the next attempt fails', () => {
   expect(resolvePullRequestReview({ ...input, comments: [blocked, comment('incomplete', 5, false)] })).toMatchObject({
     status: 'incomplete',

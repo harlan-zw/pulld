@@ -587,7 +587,7 @@ function reviewedCommitMarkers(input: CanonicalReviewInput | LegacyReviewInput):
 
 // Only accept the pair in the overview header, never text inside a finding.
 export function extractReviewedBaseSha(body: string): string | undefined {
-  return /^<!-- pulld:overview:pr-\d+ -->\r?\n<!-- pulld:reviewed-sha:[a-f\d]{40} -->\r?\n<!-- pulld:reviewed-base-sha:([a-f\d]{40}) -->/i.exec(body.trimStart())?.[1]
+  return /^<!-- pulld:(?:overview|cli-review):pr-\d+ -->\r?\n<!-- pulld:reviewed-sha:[a-f\d]{40} -->\r?\n<!-- pulld:reviewed-base-sha:([a-f\d]{40}) -->/i.exec(body.trimStart())?.[1]
 }
 
 export function normalizeBranchRefName(baseRef: string): string {
