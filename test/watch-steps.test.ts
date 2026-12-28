@@ -140,8 +140,8 @@ describe('the review step of pulldemon watch', () => {
 
   it.each([
     ['ran out of time', { partial: { reason: 'Time ran out after 30 minutes.' }, riskFlag: { kind: 'review', label: 'partial review', reason: 'This review is partial. Run it again.' } }, 'Time ran out after 30 minutes.'],
-    ['did not see every file', { reading: { inPart: true }, riskFlag: { kind: 'review', label: 'file not read', reason: '2 built files were not read.' } }, '2 built files were not read.'],
-    ['did not see every file, and the checks still run', { reading: { inPart: true }, riskFlag: { kind: 'review', label: 'CI pending', reason: 'CI checks are still pending.' } }, 'It could not read the whole change.'],
+    ['did not see every file', { reading: { leftOut: '2 built files were not read.' }, riskFlag: { kind: 'review', label: 'file not read', reason: '2 built files were not read.' } }, '2 built files were not read.'],
+    ['did not see every file, and the checks still run', { outcome: 'partial', riskFlag: { kind: 'review', label: 'CI pending', reason: 'CI checks are still pending.' } }, 'It could not read the whole change.'],
   ] as [string, Partial<LocalReviewResult>, string][])('calls a review partial when it %s', async (_name, changes, reason) => {
     expect(await steps(ok(result({ verdict: 'review', ...changes }))).steps.review(request)).toMatchObject(ok({ result: { _tag: 'Partial', reason } }))
   })

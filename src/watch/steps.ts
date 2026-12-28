@@ -48,7 +48,7 @@ export function createOwnerReader({ profile, profilePath, readAccountId }: {
 /** Reasons that say nothing about the change. Right after a push, the checks of the repository still run. */
 const CHECKS_STILL_RUN = new Set(['CI pending', 'CI unverified'])
 
-function readResult({ verdict, blockingCount, riskFlag, context, partial, reading }: LocalReviewResult): ReviewResult {
+function readResult({ verdict, blockingCount, riskFlag, context, partial, reading, outcome, report }: LocalReviewResult): ReviewResult {
   if (verdict === 'blocked')
     return { _tag: 'Problems', count: Math.max(1, blockingCount) }
   if (verdict === 'dismiss')
@@ -58,8 +58,8 @@ function readResult({ verdict, blockingCount, riskFlag, context, partial, readin
   if (partial)
     return { _tag: 'Partial', reason: partial.reason }
   const waitsForChecks = !riskFlag || CHECKS_STILL_RUN.has(riskFlag.label)
-  if (reading?.inPart || riskFlag?.label.includes('incomplete'))
-    return { _tag: 'Partial', reason: (waitsForChecks ? undefined : riskFlag?.reason) ?? 'It could not read the whole change.' }
+  if (outcome === 'partial' || Boolean(reading?.leftOut) || Boolean(report?.leftOut) || riskFlag?.label.includes('incomplete'))
+    return { _tag: 'Partial', reason: (waitsForChecks ? undefined : riskFlag?.reason) ?? reading?.leftOut ?? report?.leftOut ?? 'It could not read the whole change.' }
   return waitsForChecks ? { _tag: 'Clear' } : { _tag: 'Look', reason: riskFlag!.reason ?? `${riskFlag!.label}.` }
 }
 
