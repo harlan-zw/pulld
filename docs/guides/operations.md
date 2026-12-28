@@ -459,11 +459,23 @@ When a daemon has capacity, rerun the workflow on the current commit.
 
 Set the repository Actions variable `PULLD_REVIEW_RUNNER` to a dedicated Linux runner label.
 Use an isolated, disposable runner with Git, Bash and standard Ubuntu tools. Keep deployment credentials off it.
-The [shared workflow](../../.github/workflows/pulld.yml) uses that label only for pull requests from the same private repository.
-The author must be an owner, member or collaborator.
-Other events keep the GitHub runner. To restore the default for all reviews, remove the variable.
+The [shared workflow](../../.github/workflows/pulld.yml) uses that label only in a private repository for:
+
+- pull requests and review comments from the same repository by an owner, member or collaborator
+- issue comments and issues by an owner, member or collaborator
+- rerequested Pulld checks
+- stacked PR retargeting after a same-repository pull request merges
+
+Public repositories, fork pull requests and other events keep the GitHub runner. To restore the default for all runs, remove the variable.
 Pulldemon does not install packages or change kernel settings on self-hosted runners.
 Patch verification still requires Bubblewrap.
+
+### Run private monitors and automations on a self-hosted runner
+
+Set the repository Actions variable `PULLD_MONITOR_RUNNER` to a dedicated Linux runner label with enough memory for dependency installs and verification (separate from `PULLD_REVIEW_RUNNER`).
+The [monitors](../../.github/workflows/monitors.yml) and [automations](../../.github/workflows/automations.yml) workflows use that label only in a private repository for `schedule` and `workflow_dispatch` triggers.
+Public repositories and other triggers keep `ubuntu-24.04`.
+When Bubblewrap is unavailable inside an isolated self-hosted runner container, those workflows skip host package installs and run dependency installation, collection and verification with a sanitized environment directly in the container.
 
 ## Handle provider limits and auth failures
 

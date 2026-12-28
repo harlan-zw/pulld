@@ -691,7 +691,7 @@ describe('monitors.yml and automations.yml workflow contracts', () => {
     expect(actionStep?.env?.INPUT_MODEL_TIER).toBe(`\${{ inputs.model-tier }}`)
     expect(actionStep?.env?.INPUT_MAX_TOOL_CALLS).toBe(`\${{ inputs.max-tool-calls }}`)
     expect(actionStep?.env?.INPUT_ENCRYPTION_PUBLIC_KEY).toBe(`\${{ inputs.encryption-public-key || vars.PULLD_PUBLIC_KEY }}`)
-    expect(actionStep?.env?.INPUT_REQUIRE_BWRAP).toBe('true')
+    expect(actionStep?.env?.INPUT_REQUIRE_BWRAP).toBe(`\${{ runner.environment == 'self-hosted' && steps.bwrap.outputs.available != 'true' && 'false' || 'true' }}`)
     expect(actionStep?.env?.INPUT_TOOL_SECRETS).toBe(`\${{ secrets.tool-secrets }}`)
     expect(JSON.stringify(actionStep?.env)).not.toContain('collect-secrets')
     expect(actionStep?.run).toContain('EXPECTED_BUNDLE_SHA256')
