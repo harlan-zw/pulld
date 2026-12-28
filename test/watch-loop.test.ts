@@ -1,4 +1,5 @@
 import type { Result, TaskFailure } from '../src/types.ts'
+import type { PullRequestEvent, WatchEventTarget } from '../src/watch/events.ts'
 import type { OpenPullRequest } from '../src/watch/github.ts'
 import type { ReviewFailure, RunWatchOptions, WatchEnd } from '../src/watch/loop.ts'
 import type { FinishedReview, WatchState } from '../src/watch/state.ts'
@@ -700,5 +701,96 @@ describe('pulldemon watch: idle cost', () => {
     await pass(HOUR)
     expect(world.polls).toBeGreaterThan(55)
     expect(world.polls).toBeLessThan(66)
+  })
+})
+
+describe('pulldemon watch: gh event listen wakeups', () => {
+  it('cancels a running review immediately when a push event arrives before the next poll', async () => {
+    world.push(1, 'aa', { pushedAt: START - HOUR })
+    world.reviewMs = 10 * MINUTE
+    let emitEvent: ((event: PullRequestEvent) => void) | undefined
+    const synced: WatchEventTarget[][] = []
+    let closed = false
+
+    const controller = new AbortController()
+    const state = createWatchState([REPO], 20, Date.now())
+    const ended = runWatch({
+      state,
+      save: next => writeWatchState(world.path, next),
+      poll: world.poll,
+      steps: world.steps,
+      signal: controller.signal,
+      createEventStream: (onEvent) => {
+        emitEvent = onEvent
+        return {
+          sync: targets => synced.push([...targets]),
+          close: () => {
+            closed = true
+          },
+        }
+      },
+    })
+
+    await pass(5 * SECOND)
+    expect(world.reviews).toHaveLength(1)
+    expect(synced.at(-1)).toEqual([{ repository: REPO, number: 1, url: `https://github.com/${REPO}/pull/1` }])
+
+    // Push arrives 5 seconds into the 60-second poll window; the event stream wakes the loop immediately.
+    world.push(1, 'bb')
+    emitEvent!({
+      type: 'com.github.pull_request.head.changed.v1',
+      repository: REPO,
+      number: 1,
+      url: `https://github.com/${REPO}/pull/1`,
+    })
+    await pass(1)
+    expect(world.reviews[0]!.end).toBe('cancelled')
+
+    controller.abort()
+    await pass(0)
+    await ended
+    expect(closed).toBe(true)
+  })
+
+  it('polls only the affected repository on an early event wake', async () => {
+    const otherRepo = 'acme/docs'
+    const polled: string[] = []
+    let emitEvent: ((event: PullRequestEvent) => void) | undefined
+    const controller = new AbortController()
+    const state = createWatchState([REPO, otherRepo], 20, Date.now())
+    const ended = runWatch({
+      state,
+      save: next => writeWatchState(world.path, next),
+      poll: async (repository) => {
+        polled.push(repository)
+        return repository === REPO ? world.poll(repository) : ok({ _tag: 'Unchanged' })
+      },
+      steps: world.steps,
+      signal: controller.signal,
+      createEventStream: (onEvent) => {
+        emitEvent = onEvent
+        return {
+          sync: () => {},
+          close: () => {},
+        }
+      },
+    })
+
+    await pass(5 * SECOND)
+    expect(polled).toEqual([REPO, otherRepo])
+    polled.length = 0
+
+    emitEvent!({
+      type: 'com.github.pull_request.state.changed.v1',
+      repository: REPO,
+      number: 1,
+      url: `https://github.com/${REPO}/pull/1`,
+    })
+    await pass(1)
+    expect(polled).toEqual([REPO])
+
+    controller.abort()
+    await pass(0)
+    await ended
   })
 })

@@ -1,4 +1,5 @@
 import type { Result, TaskFailure } from '../types.ts'
+import type { PullRequestEvent, WatchEventStream, WatchEventTarget } from './events.ts'
 import type { OpenPullRequest, PollSnapshot } from './github.ts'
 import type { FinishedReview, Progress, WatchedPullRequest, WatchedRepository, WatchState } from './state.ts'
 import { err } from '../types.ts'
@@ -46,6 +47,8 @@ export interface RunWatchOptions {
   until?: number
   signal: AbortSignal
   onEvent?: (event: WatchEvent) => void
+  /** Optional `gh event listen` stream that wakes the loop immediately when a watched pull request changes. */
+  createEventStream?: (onEvent: (event: PullRequestEvent) => void) => WatchEventStream
 }
 
 const MINUTE_MS = 60_000
@@ -66,13 +69,15 @@ const toFailure = (error: unknown): Result<never, TaskFailure> => err({ _tag: 'P
  * Watches the listed repositories and reviews the person's own pull requests, one at a time.
  * Every change goes through `move`, so the state file and the log always agree.
  */
-export async function runWatch({ state, save, poll, steps, until, signal, onEvent }: RunWatchOptions): Promise<WatchEnd> {
+export async function runWatch({ state, save, poll, steps, until, signal, onEvent, createEventStream }: RunWatchOptions): Promise<WatchEnd> {
   const open = new Set<string>()
+  const dirtyRepositories = new Set<string>()
   let running: { key: string, controller: AbortController, done: Promise<void> } | undefined
   /** Set when GitHub asks for fewer requests. It covers every repository. */
   let slowDown: { reason: string, retryAt: number } | undefined
   let limitShownOn: string | undefined
   let firstCheck = true
+  let nextFullPollAt = 0
   let broken: { error: unknown } | undefined
   let wake = (): void => {}
 
@@ -285,9 +290,29 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     wake = () => {}
   }
 
+  const eventStream = createEventStream?.((event) => {
+    if (signal.aborted)
+      return
+    if (state.repositories.some(repository => repository.name === event.repository)) {
+      dirtyRepositories.add(event.repository)
+      wake()
+    }
+  })
+
+  const syncEventTargets = (): void => {
+    if (!eventStream)
+      return
+    const targets: WatchEventTarget[] = state.pullRequests
+      .filter(entry => open.has(keyOf(entry)))
+      .toSorted(compareTurns)
+      .map(({ repository, number, url }) => ({ repository, number, url }))
+    eventStream.sync(targets)
+  }
+
   const stopped = new Promise<undefined>((resolve) => {
     signal.addEventListener('abort', () => {
       // The AI run costs money, so it ends first. Nothing here waits for GitHub.
+      eventStream?.close()
       running?.controller.abort()
       wake()
       resolve(undefined)
@@ -298,23 +323,37 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       if (broken)
         throw broken.error
       // Ask GitHub before every start. A review must never begin on a commit that is already old.
-      for (const repository of state.repositories) {
+      const loopStarted = Date.now()
+      const fullPoll = firstCheck || dirtyRepositories.size === 0 || loopStarted >= nextFullPollAt
+      const repositoriesToCheck = fullPoll
+        ? state.repositories
+        : state.repositories.filter(repository => dirtyRepositories.has(repository.name))
+      if (fullPoll)
+        dirtyRepositories.clear()
+      else
+        repositoriesToCheck.forEach(repository => dirtyRepositories.delete(repository.name))
+      for (const repository of repositoriesToCheck) {
         if (!signal.aborted)
           await check(repository)
       }
       if (signal.aborted)
         break
+      syncEventTargets()
       if (firstCheck)
         onEvent?.({ _tag: 'FirstCheck', open: open.size })
       firstCheck = false
       const checked = Date.now()
+      nextFullPollAt = fullPoll ? checked + POLL_MS : Math.min(nextFullPollAt, checked + POLL_MS)
       shortenWaits(state, checked)
       startNext(checked)
       save(state)
       if (!running && until !== undefined && checked >= until)
         return { _tag: 'Ended' }
+      if (dirtyRepositories.size > 0)
+        continue
       const nextDue = [...state.pullRequests.map(dueAt), state.pause?.until].filter(due => due !== undefined && due > checked) as number[]
-      const pauseMs = Math.min(POLL_MS, ...nextDue.map(due => due - checked))
+      const pollWaitMs = Math.max(0, nextFullPollAt - checked)
+      const pauseMs = Math.min(POLL_MS, pollWaitMs, ...nextDue.map(due => due - checked))
       await rest(pauseMs)
       const sleptMs = Date.now() - checked - pauseMs
       if (sleptMs > ASLEEP_MS)
@@ -322,6 +361,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     }
   }
   finally {
+    eventStream?.close()
     running?.controller.abort()
     await running?.done
   }
