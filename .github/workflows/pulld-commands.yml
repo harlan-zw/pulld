@@ -17,11 +17,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  pulld:
+  # GitHub keeps the base commit of the last push. When main moved since then, for example before a draft became ready,
+  # a review would read old files and rules. Nothing is wrong with the change, so the review is skipped and not red.
+  # A re-run gets the same old commit. Only a push helps.
+  base:
+    name: Compare with main
     if: >-
       vars.PULLD_REVIEW_APP_ID != '' && !github.event.pull_request.draft &&
       ((github.event.action != 'labeled' && github.event.pull_request.head.repo.full_name == github.repository) ||
        (github.event.action == 'labeled' && github.event.label.name == 'pulld:review' && github.event.sender.type == 'User'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      current: ${{ steps.main.outputs.current }}
+    steps:
+      - name: Compare with main
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          # The review of a fork reads no files of the base.
+          if [[ "$main_sha" == "$BASE_SHA" || "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+            exit
+          fi
+          message='Not reviewed. Main moved after the last push. Push again to get a review.'
+          echo "::notice title=Not reviewed::$message"
+          printf '### Not reviewed\n\n%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+  pulld:
+    needs: base
+    if: needs.base.outputs.current == 'true'
     environment: pulld-review
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -77,7 +108,7 @@ jobs:
           fi
           main_sha=$(git rev-parse --verify refs/remotes/origin/main) || fail_review_context "Missing origin/main. Check the checkout and fetch history."
           if [[ "$main_sha" != "$BASE_SHA" ]]; then
-            fail_review_context "The event used $BASE_SHA. Main now points to $main_sha. Sync your branch with main and push again."
+            fail_review_context "The event used $BASE_SHA. Main now points to $main_sha. Push again to get a review."
           fi
           git merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null || fail_review_context "Cannot verify a common ancestor for $BASE_SHA and $HEAD_SHA. Check the branch history and retry."
           file="$RUNNER_TEMP/pulld-context.json"

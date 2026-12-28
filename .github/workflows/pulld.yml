@@ -73,7 +73,7 @@ on:
         default: true
         type: boolean
       wait-for-daemon:
-        description: Seconds to wait for an online daemon before exiting neutrally.
+        description: Seconds to wait for an online daemon.
         required: false
         default: 30
         type: number
@@ -143,7 +143,24 @@ jobs:
       (github.event_name != 'pull_request_review_comment' || (github.event.sender.type == 'User' && github.event.action == 'created' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (github.event.comment.in_reply_to_id != null || contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && (inputs.app-id != '' || vars.PULLD_APP_ID != '') && contains(github.event.comment.body || '', '@'))))) &&
       (github.event_name != 'issues' || (github.event.sender.type == 'User' && !(github.event.action == 'opened' && github.event.issue.user.type == 'Bot') && !contains(github.event.issue.body || '', '<!-- pulld:state:') && (github.event.action == 'opened' || (github.event.action == 'labeled' && (github.event.label.name == 'pulld:triage' || github.event.label.name == 'pulld:implement' || github.event.label.name == 'ready'))))) &&
       (github.event_name != 'check_run' || (github.event.action == 'rerequested' && startsWith(github.event.check_run.name || '', 'pulld')))
-    runs-on: ubuntu-24.04
+    # Only trusted events in a private repository may use its dedicated runner.
+    runs-on: >-
+      ${{ github.event.repository.private == true &&
+          (
+            (github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)) ||
+            (github.event_name == 'issue_comment' &&
+              contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+            (github.event_name == 'pull_request_review_comment' &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+            (github.event_name == 'issues' &&
+              contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) ||
+            (github.event_name == 'check_run' &&
+              github.event.action == 'rerequested')
+          ) &&
+          vars.PULLD_REVIEW_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       id-token: write
@@ -205,7 +222,9 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Ensure bubblewrap for isolated verify
-        if: ${{ steps.pr_meta.outputs.is_fork != 'true' && github.event_name != 'pull_request_target' && github.event_name != 'workflow_run' }}
+        # A self-hosted runner must never change host packages or sysctls.
+        # Patch verification still requires bubblewrap through INPUT_REQUIRE_BWRAP.
+        if: ${{ runner.environment != 'self-hosted' && steps.pr_meta.outputs.is_fork != 'true' && github.event_name != 'pull_request_target' && github.event_name != 'workflow_run' }}
         shell: bash
         run: |
           if ! command -v bwrap >/dev/null 2>&1; then
@@ -320,7 +339,11 @@ jobs:
       github.event.action == 'closed' &&
       github.event.pull_request.merged == true &&
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    # Only merged same-repo pull requests in a private repository may use its dedicated runner.
+    runs-on: >-
+      ${{ github.event.repository.private == true &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          vars.PULLD_REVIEW_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: write

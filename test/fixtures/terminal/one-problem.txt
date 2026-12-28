@@ -1,0 +1,15 @@
+Fix 1 problem before you push.
+
+  src/export.ts:2
+    rows.forEach(async row => write(row))
+
+  exportRows returns before the rows are written.
+  forEach ignores the promises. A caller that closes the file next loses
+  rows.
+
+  Fix: Keep the for...of loop with await, or return
+  Promise.all(rows.map(write)).
+
+Reviewed your uncommitted changes. Tests not run.
+Next: fix it, then review again:
+  npx pulldemon review

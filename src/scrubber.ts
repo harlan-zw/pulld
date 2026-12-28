@@ -1,6 +1,6 @@
 import type { SafeOutputProposal } from './protocol.ts'
 import { hidePrivateKeys } from './private-key.ts'
-import { MAX_CLASSIFICATION_INVARIANT_CHARS, MAX_CLASSIFICATION_TEXT_CHARS } from './protocol.ts'
+import { MAX_CLASSIFICATION_TEXT_CHARS } from './protocol.ts'
 
 export { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle } from './markdown-neutralize.ts'
 export type { MarkdownNeutralizeMode, NeutralizeGitHubMarkdownOptions } from './markdown-neutralize.ts'
@@ -68,7 +68,34 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
   return out
 }
 
-const PULLD_MARKER_START = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem):/i
+/** A shorter name can be an ordinary word, such as `ana` or `admin`. */
+const MIN_PROXY_TOKEN_CHARS = 12
+
+/**
+ * The login of each proxy in the environment, for `privateDetails`: `user:password`, or a token in the place of the name.
+ * A general rule for such URLs would also change ordinary code, such as a database address in a test.
+ */
+export function proxyLogins(env: NodeJS.ProcessEnv): string[] {
+  const logins = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'].flatMap(name => [env[name], env[name.toLowerCase()]]).flatMap((url) => {
+    const match = /^(?:[a-z][\w+.-]*:\/\/)?([^\s/@:]+)(?::([^\s/@]*))?@([^\s/]+)/i.exec(url?.trim() ?? '')
+    if (!match)
+      return []
+    const [, name = '', password = '', host = ''] = match
+    if (password)
+      return [`${name}:${password}`]
+    return [`${name}@${host}`, ...(name.length >= MIN_PROXY_TOKEN_CHARS ? [name] : [])]
+  })
+  return [...new Set(logins.flatMap((login) => {
+    try {
+      return [login, decodeURIComponent(login)]
+    }
+    catch {
+      return [login]
+    }
+  }))]
+}
+
+const PULLD_MARKER_START = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage|result|problem|decision):/i
 const MAX_NESTED_MARKERS = 20
 
 /** A marker ends at the first `>`. So each part between two of them is read once, however many markers it starts. */
@@ -112,12 +139,6 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
       let scrubbedClassification: Extract<SafeOutputProposal, { type: 'post_review' }>['classification']
       if (proposal.classification !== undefined) {
         const c = proposal.classification
-        const scrubbedInvariants = c.architecture.invariantsChecked
-          ?.map(item => cleanOptionalClassificationText(item, MAX_CLASSIFICATION_INVARIANT_CHARS))
-          .filter((item): item is string => item !== undefined)
-        const dedupedInvariants = scrubbedInvariants && scrubbedInvariants.length > 0
-          ? [...new Set(scrubbedInvariants)]
-          : undefined
         const scrubbedQuestion = c.decisions.question !== undefined
           ? cleanOptionalClassificationText(c.decisions.question, MAX_CLASSIFICATION_TEXT_CHARS)
           : undefined
@@ -132,7 +153,6 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
           architecture: {
             status: c.architecture.status,
             reason: cleanRequiredClassificationText(c.architecture.reason, MAX_CLASSIFICATION_TEXT_CHARS),
-            ...(dedupedInvariants !== undefined ? { invariantsChecked: dedupedInvariants } : {}),
           },
           decisions: {
             needsHuman: c.decisions.needsHuman,
@@ -166,6 +186,7 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
               })),
             }
           : {}),
+        ...(proposal.threadChecks ? { threadChecks: proposal.threadChecks.map(check => ({ ...check, ...(check.problem ? { problem: cleanBody(check.problem) } : {}) })) } : {}),
         ...(scrubbedClassification !== undefined ? { classification: scrubbedClassification } : {}),
       }
     }
@@ -202,6 +223,7 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
       return {
         ...proposal,
         body: cleanBody(proposal.body),
+        ...(proposal.remember !== undefined ? { remember: cleanBody(proposal.remember) } : {}),
       }
     case 'enable_auto_merge':
       return proposal

@@ -82,7 +82,7 @@ describe('an answer that we cannot read in full', () => {
     ['text that we cannot cut safely', { proof: 'x'.repeat(2_100) }],
   ])('leaves out a finding with %s, and names it', async (_name, fault) => {
     expect(await readLocal({ findings: [finding, { ...other, ...fault }] }))
-      .toEqual({ event: 'COMMENT', findings: [finding], reason: '1 finding could not be read: "Auth is bypassed".' })
+      .toEqual({ event: 'COMMENT', findings: [finding], reason: '1 problem could not be read in full: "Auth is bypassed".' })
   })
 
   // An unknown field can hold a verdict or a second problem. The finding stays, and the reader sees the text.
@@ -124,27 +124,27 @@ describe('an answer that we cannot read in full', () => {
     ['no title at all', { proof: 'Empty token passes.', severity: 'high' }, '"{"proof":"Empty token passes.", "severity":"high"}"'],
     ['a title that we cannot cut safely', { summary: 'x'.repeat(130), severity: 'high' }, 'a long title'],
   ])('names a finding with %s', async (_name, broken, title) => {
-    expect((await readLocal({ findings: [finding, broken] })).reason).toBe(`1 finding could not be read: ${title}.`)
+    expect((await readLocal({ findings: [finding, broken] })).reason).toBe(`1 problem could not be read in full: ${title}.`)
   })
 
   it('names ten findings at most, and starts with the most severe one', async () => {
     const broken = Array.from({ length: 11 }, (_, i) => ({ ...other, summary: `Problem ${i}`, severity: 'minor' }))
     const { reason } = await readLocal({ findings: [...broken, { ...other, severity: 'CRITICAL' }] })
-    expect(reason).toBe(`12 findings could not be read: "Auth is bypassed", ${broken.slice(0, 9).map(({ summary }) => `"${summary}"`).join(', ')} and 2 more.`)
+    expect(reason).toBe(`12 problems could not be read in full: "Auth is bypassed", ${broken.slice(0, 9).map(({ summary }) => `"${summary}"`).join(', ')} and 2 more.`)
   })
 
   it('starts with the unknown field that can block', async () => {
     const many = Array.from({ length: 20 }, (_, i) => ({ ...finding, summary: `Problem ${i}`, category: 'bug' }))
     const { reason } = await readLocal({ findings: [...many, { ...other, mustFix: true }] })
     expect(reason).toMatch(/^In "Auth is bypassed", this could not be read: mustFix: true\.\nIn "Problem 0"/)
-    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\.\n11 more findings have a field that could not be read\.$/)
+    expect(reason).toMatch(/In "Problem 8", this could not be read: category: bug\.\n11 more problems have a field that could not be read\.$/)
   })
 
   // The protocol allows 100 findings, and the notice is one of them.
   it('shows the most severe findings when there are more than 100', async () => {
     const many = Array.from({ length: 99 }, (_, i) => ({ ...finding, summary: `Problem ${i}` }))
     expect(await readLocal({ findings: [{ ...finding, summary: 'Small one', severity: 'low' }, ...many, { ...other, severity: 'urgent' }, finding] }))
-      .toEqual({ event: 'COMMENT', findings: many, reason: '1 finding could not be read: "Auth is bypassed".\n2 findings are not shown, because the limit is 99: "Fee is charged twice", "Small one".' })
+      .toEqual({ event: 'COMMENT', findings: many, reason: '1 problem could not be read in full: "Auth is bypassed".\n2 problems are not shown, because the limit is 99: "Fee is charged twice", "Small one".' })
   })
 
   // The text can hold a warning that the review does not.
@@ -174,7 +174,7 @@ describe('an answer that we cannot read in full', () => {
     const result = await read(beside({ type: 'comment', body: 'Do not merge' }, [{ ...finding, summary: 'Small one', severity: 'low' }, ...many]), true)
     const review = result._tag === 'Ok' ? result.value.review : undefined
     expect(review?.findings).toHaveLength(100)
-    expect(review && takePartialMark(review)).toMatchObject({ review: { findings: many }, reason: '1 finding is not shown, because the limit is 99: "Small one".\nThe reviewer also wrote text that has no place in this review: comment: Do not merge.' })
+    expect(review && takePartialMark(review)).toMatchObject({ review: { findings: many }, reason: '1 problem is not shown, because the limit is 99: "Small one".\nThe reviewer also wrote text that has no place in this review: comment: Do not merge.' })
   })
 
   it('keeps a request for changes when the agent copies our notice', async () => {
@@ -265,26 +265,27 @@ describe('a local review that is partial', () => {
   it('says so above the findings, and exits with 1', async () => {
     const complete = await review([whole])
     expect(complete.exitCode).toBe(0)
-    expect(complete.output).not.toContain('Partial review')
+    expect(complete.output).not.toContain('run the review again')
     const partial = await review([markPartialReview(whole, reason)])
     expect(partial.exitCode).toBe(1)
-    expect(partial.output).toMatch(/Partial review\. One finding could not be read: "Auth is bypassed"\.[\s\S]*Fee is charged twice/)
-    expect(partial.output).not.toMatch(/^Blocked|Part of this review could not be read/)
+    expect(partial.output).toMatch(/^Please run the review again\. A part of it is missing\.\n\nOne finding could not be read: "Auth is bypassed"\.[\s\S]*Fee is charged twice/m)
+    // The reviewer read the change. Only its answer has a gap.
+    expect(partial.output).not.toMatch(/No problems found|read the rest yourself|Part of this review could not be read/)
   })
 
   it('shows a finished review with a guessed score', async () => {
     const { exitCode, output } = await review([`\`\`\`pulld-proposals\n${JSON.stringify({ proposals: [{ ...whole, value: '74/100' }] })}\n\`\`\``])
     expect(exitCode).toBe(1)
-    expect(output).toMatch(/Partial review\. A part of the review could not be read: value: 74\/100\.[\s\S]*Fee is charged twice/)
+    expect(output).toMatch(/A part of it is missing\.\n\nA part of the review could not be read: value: 74\/100\.[\s\S]*Fee is charged twice/)
   })
 
-  it.each<[string, Review]>([
-    ['another finding blocks', { ...whole, findings: [{ ...finding, severity: 'high', confidence: 95 }] }],
-    ['the reviewer asks for changes', veto],
-  ])('keeps the reason when %s', async (_name, blocked) => {
+  it.each<[string, Review, RegExp]>([
+    ['another finding blocks', { ...whole, findings: [{ ...finding, severity: 'high', confidence: 95 }] }, /^Fix 1 problem before you push\. .*A part of this review is missing, so run it again\. One finding could not be read/],
+    ['the reviewer asks for changes', veto, /^Please run the review again\. .*One finding could not be read.*The reviewer asked for changes\. /],
+  ])('keeps the reason when %s', async (_name, blocked, text) => {
     const { exitCode, output } = await review([markPartialReview(blocked, reason)])
     expect(exitCode).toBe(1)
-    expect(output).toMatch(/^Blocked[\s\S]*Partial review\. One finding could not be read/)
+    expect(output.replaceAll(/\s+/g, ' ')).toMatch(text)
   })
 
   it('runs the security review too, and gives the reasons of both', async () => {
@@ -295,15 +296,16 @@ describe('a local review that is partial', () => {
       'preset: strict\nmergeRisk:\n  sensitivePaths: [fee.ts]\n',
     )
     expect(left).toBe(0)
-    expect(output).toContain(`Partial review. ${reason} ${second}`)
+    expect(output.replaceAll(/\s+/g, ' ')).toContain(`- ${reason} - ${second}`)
   })
 
-  it('shows a long reason to the end, and pings nobody', async () => {
+  it('shows a long reason to the end, and gives a program no text that pings somebody', async () => {
     const long = `${'One finding could not be read. '.repeat(12)}The last one: "@octocat says auth is bypassed".`
     for (const args of [[], ['--json']]) {
       const { output } = await review([markPartialReview(whole, long)], args)
       expect(output).toContain('says auth is bypassed')
-      expect(output).not.toContain('@octocat')
+      // A terminal pings nobody, so it shows the name as it is. A program can post this text.
+      expect(output.includes('@octocat')).toBe(args.length === 0)
     }
   })
 
@@ -311,7 +313,7 @@ describe('a local review that is partial', () => {
     const { output } = await review([markPartialReview({ ...whole, findings: [] }, reason)], ['--json'])
     const result = JSON.parse(output) as { verdict: string, findings: unknown[], partial: { reason: string }, renderedMarkdown: string }
     expect(result).toMatchObject({ verdict: 'review', findings: [], partial: { reason }, riskFlag: { label: 'partial review' } })
-    expect(result.renderedMarkdown).toContain(`**Partial review.** ${reason}`)
+    expect(result.renderedMarkdown).toContain(`🟡 **Please run the review again. A part of it is missing.**\n\n${reason}\n`)
     expect(result.renderedMarkdown).not.toContain('pulld:reviewed-sha')
   })
 })

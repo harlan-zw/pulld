@@ -659,7 +659,7 @@ describe('parseJobSpec', () => {
         risk: { level: 'low', reason: '  Scoped parser fix with tests.  ' },
         architecture: {
           status: 'preserved',
-          invariantsChecked: ['Policy files read from baseRef', 'Policy files read from baseRef'],
+          invariantsChecked: ['An older daemon still sends this list'],
           reason: '  No trust boundary changed.  ',
         },
         decisions: { needsHuman: false, question: '   ' },
@@ -679,7 +679,6 @@ describe('parseJobSpec', () => {
           risk: { level: 'low', reason: 'Scoped parser fix with tests.' },
           architecture: {
             status: 'preserved',
-            invariantsChecked: ['Policy files read from baseRef'],
             reason: 'No trust boundary changed.',
           },
           decisions: { needsHuman: false },
@@ -751,7 +750,6 @@ describe('parseJobSpec', () => {
       { ...baseClassification, risk: { level: 'low', reason: '   ' } },
       { ...baseClassification, architecture: { status: 'broken', reason: 'Invalid status' } },
       { ...baseClassification, architecture: { status: 'preserved', reason: '' } },
-      { ...baseClassification, architecture: { status: 'preserved', reason: 'ok', invariantsChecked: [''] } },
       { ...baseClassification, decisions: { needsHuman: 'no' } },
       { ...baseClassification, decisions: { needsHuman: false, hasUnverifiedAssumptions: 'yes' } },
       { ...baseClassification, decisions: { needsHuman: true, question: 123 } },
@@ -786,7 +784,6 @@ describe('parseJobSpec', () => {
         architecture: {
           status: 'violated',
           reason: `${'x'.repeat(492)} abcd`,
-          invariantsChecked: ['<!-- pulld:state:foo -->', `${'y'.repeat(272)} abcd`],
         },
         decisions: { needsHuman: true, question: '<!-- pulld:overview:pr-42 -->' },
         breakGlass: { active: true, trigger: 'revert', reason: `${'z'.repeat(492)} abcd` },
@@ -797,8 +794,6 @@ describe('parseJobSpec', () => {
     if (reparsed._tag === 'Ok' && reparsed.value.type === 'post_review') {
       expect(reparsed.value.classification?.risk.reason).toBe('[redacted]')
       expect(reparsed.value.classification?.architecture.reason.length).toBeLessThanOrEqual(500)
-      expect(reparsed.value.classification?.architecture.invariantsChecked).toHaveLength(1)
-      expect(reparsed.value.classification?.architecture.invariantsChecked?.[0]?.length).toBeLessThanOrEqual(280)
       expect(reparsed.value.classification?.decisions.question).toBeUndefined()
       expect(reparsed.value.classification?.breakGlass?.reason?.length).toBeLessThanOrEqual(500)
       expect(reparsed.value.findings).toHaveLength(1)
@@ -927,6 +922,12 @@ describe('parseJobSpec', () => {
     expect(parseJobEventPayload({ type: 'job.completed', status: 'failed', ...limit })).toEqual({ _tag: 'Ok', value: { type: 'job.completed', status: 'failed' } })
     for (const retryAt of [1_798_462_800, 'tomorrow', '+058961-01-01T00:00:00.000Z', '2026-12-28T13:00:00.000Z <b>'])
       expect(parseJobEventPayload({ ...event, retryAt, limitConfirmed: 'yes' })).toEqual({ _tag: 'Ok', value: event })
+  })
+
+  it('takes only names of rule files, because a public comment shows them', () => {
+    const event = { type: 'job.completed', status: 'succeeded' }
+    expect(parseJobEventPayload({ ...event, ruleFiles: ['REVIEW.md', 'AGENTS.md (first part)', '[x](https://example.com).md', '../x.md', 7] })).toEqual({ _tag: 'Ok', value: { ...event, ruleFiles: ['REVIEW.md', 'AGENTS.md (first part)'] } })
+    expect(parseJobEventPayload({ ...event, ruleFiles: 'REVIEW.md' })).toEqual({ _tag: 'Ok', value: event })
   })
 
   it('validates job.round_ready event payloads, ToolDescriptor.timeoutMs, and http backend', () => {

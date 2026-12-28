@@ -1,6 +1,7 @@
 # Choose whose changes you review
 
 Your Claude login, your ChatGPT login and your API keys review your own changes. A local model reviews any change.
+These rules apply from 0.29.0.
 
 | Whose change | Claude or ChatGPT login | API key | Local model |
 | --- | --- | --- | --- |
