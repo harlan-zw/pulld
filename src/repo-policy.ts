@@ -1,3 +1,4 @@
+import type { GitHubRestHelper } from './github.ts'
 import type { OutsideAuthors } from './outside-authors.ts'
 import type { RepoPrConformanceConfig, RepoPrConformanceOptions } from './pr-conformance.ts'
 import type { ClassifierMode, SystemRiskProfile } from './presets/classifier.ts'
@@ -5,11 +6,13 @@ import type { ReviewPolicy } from './presets/policy.ts'
 import type { PullRequestAssessment } from './presets/scoring.ts'
 import type { AgentBackend, JobTrigger, SafeOutputType } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
+import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { lstat, readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { parse as parseYaml } from 'yaml'
+import { githubObject } from './github-auth.ts'
 import { parseOutsideAuthors } from './outside-authors.ts'
 import { isSafeRepoRelativeTemplatePath } from './pr-conformance.ts'
 import {
@@ -43,6 +46,8 @@ const MAX_POLICY_URL_CHARS = 2048
 const MAX_PROTECTED_PATHS = 200
 const MAX_PR_CONFORMANCE_AUTHORS = 100
 const MAX_AUTHOR_CHARS = 128
+const MAX_OPTIONAL_CHECKS = 50
+const MAX_CHECK_NAME_CHARS = 255
 const MAX_CELL_CHARS = 240
 const MARKER_FRAGMENT_PATTERN = /<!--|-->/g
 
@@ -70,12 +75,20 @@ export interface RepoPulldConfig {
   nested?: NestedPolicyMode
   /** Labels that activate Break glass mode (in addition to verified reverts). */
   breakGlassLabels?: string[]
-  /** When true, carries forward human approval / auto-merge across `same_intent` follow-up pushes. */
+  /** `false`: a push that leaves the change the same still gets a small review. */
   reuseApprovalOnSameIntent?: boolean
+  /** False takes away the `[skip review]` line, so every pull request gets a review. */
+  allowSkipReview?: boolean
+  /** `gate.skipProseOnly`: a pull request that changes only documentation gets no review. */
+  skipProseOnly?: boolean
   /** Authors outside the repository whose text may reach the agent. Only the root file sets this. Nobody by default. */
   outsideAuthors?: OutsideAuthors
+  /** Exact names of checks that a person does not wait for. Only the root file sets this, because checks belong to the whole commit. */
+  optionalChecks?: string[]
   /** Optional offline Ed25519 white-label license key (`pulld_lic_v1.<payload>.<sig>`). */
   licenseKey?: string
+  /** Settings that no code reads, such as `gate.directionMode`. They change nothing, and the owner should know. */
+  unknownSettings?: string[]
   /** Ancestor `.pulld.yaml` paths merged to produce this effective configuration. */
   sourcePolicyFiles?: string[]
 }
@@ -131,6 +144,71 @@ export function defaultRepoPulldConfig(): RepoPulldConfig {
   return {
     policy: BUILTIN_REVIEW_POLICIES.balanced,
   }
+}
+
+interface KnownSettings { [name: string]: true | KnownSettings }
+const MERGE_RISK: KnownSettings = { sensitivePaths: { add: true }, ignorePaths: true, containedPaths: true }
+/** Every setting that code reads. `version` changes nothing, but nobody expects that it does. */
+const KNOWN_SETTINGS: KnownSettings = {
+  ...Object.fromEntries([
+    'version',
+    'preset',
+    'verify',
+    'reviewPrompt',
+    'inlineFollowUps',
+    'allowPushToPrBranch',
+    'autoRepair',
+    'autoMerge',
+    'autoMergeLabel',
+    'agent',
+    'model',
+    'protectedPaths',
+    'ignorePaths',
+    'aiPolicyUrl',
+    'classifierMode',
+    'nested',
+    'breakGlassLabels',
+    'reuseApprovalOnSameIntent',
+    'allowSkipReview',
+    'outsideAuthors',
+    'optionalChecks',
+    'licenseKey',
+    // An unknown name in here is an error already.
+    'prConformance',
+  ].map(name => [name, true as const])),
+  sensitivePaths: { add: true },
+  labels: { ready: true, spec: true, needsInfo: true, autoMerge: true },
+  review: { roles: true, ignorePaths: true, mergeRisk: MERGE_RISK },
+  mergeRisk: MERGE_RISK,
+  reviewers: { set: true, add: true },
+  policy: {
+    fastMerge: { minEase: true, minConfidence: true, allowSanityProof: true, docsAndDepsOnly: true, requireTestChange: true },
+    sensitivePaths: { add: true },
+    ignorePaths: true,
+    containedPaths: true,
+    repairMaxRounds: true,
+  },
+  systemProfile: { productType: true, description: true, highCostFailureModes: true, invariants: true },
+  gate: { enabled: true, skipProseOnly: true },
+}
+
+function findUnknownSettings(raw: Record<string, unknown>, known = KNOWN_SETTINGS, prefix = ''): string[] {
+  return Object.entries(raw).flatMap(([name, value]) => {
+    const inside = Object.hasOwn(known, name) ? known[name]! : undefined
+    if (inside === undefined)
+      return [prefix + name.replaceAll(/[^\w-]/g, '?').slice(0, 60)]
+    return inside !== true && isPlainObject(value) ? findUnknownSettings(value, inside, `${prefix}${name}.`) : []
+  })
+}
+
+const MAX_NAMED_SETTINGS = 20
+
+/** One sentence for the log and for `pulldemon doctor`, or nothing when every setting works. */
+export function describeUnknownSettings(names: readonly string[] | undefined): string | undefined {
+  if (!names?.length)
+    return
+  const more = names.length - MAX_NAMED_SETTINGS
+  return `Pulldemon does not know ${names.length === 1 ? 'this setting' : 'these settings'} in .pulld.yaml, so ${names.length === 1 ? 'it does' : 'they do'} nothing: ${names.slice(0, MAX_NAMED_SETTINGS).join(', ')}${more > 0 ? ` and ${more} more` : ''}.`
 }
 
 /** Parses `.pulld.yaml` text into a validated `RepoPulldConfig`, defaulting to `balanced` when empty. */
@@ -365,9 +443,30 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     reuseApprovalOnSameIntent = raw.reuseApprovalOnSameIntent
   }
 
+  if (raw.allowSkipReview !== undefined && typeof raw.allowSkipReview !== 'boolean')
+    return err(configError('allowSkipReview must be a boolean.'))
+
+  let skipProseOnly: boolean | undefined
+  if (raw.gate !== undefined) {
+    if (!isPlainObject(raw.gate))
+      return err(configError('gate must be an object.'))
+    const { enabled, skipProseOnly: skips } = raw.gate
+    if ((enabled !== undefined && typeof enabled !== 'boolean') || (skips !== undefined && typeof skips !== 'boolean'))
+      return err(configError('gate.enabled and gate.skipProseOnly must be booleans.'))
+    skipProseOnly = enabled === false ? false : skips
+  }
+
   const outsideAuthors = parseOutsideAuthors(raw.outsideAuthors)
   if (raw.outsideAuthors !== undefined && outsideAuthors === undefined)
     return err(configError('outsideAuthors must be true, false, or a list of up to 100 GitHub logins. An app account ends with [bot].'))
+
+  let optionalChecks: string[] | undefined
+  if (raw.optionalChecks !== undefined) {
+    // eslint-disable-next-line no-control-regex
+    if (!Array.isArray(raw.optionalChecks) || raw.optionalChecks.length > MAX_OPTIONAL_CHECKS || raw.optionalChecks.some(item => typeof item !== 'string' || item.trim().length === 0 || item.length > MAX_CHECK_NAME_CHARS || /[\u0000-\u001F\u007F]/.test(item)))
+      return err(configError(`optionalChecks must be a list of up to ${MAX_OPTIONAL_CHECKS} exact check names.`))
+    optionalChecks = [...new Set((raw.optionalChecks as string[]).map(item => item.trim()))]
+  }
 
   let licenseKey: string | undefined
   if (raw.licenseKey !== undefined) {
@@ -377,8 +476,10 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     licenseKey = raw.licenseKey.trim()
   }
 
+  const unknownSettings = findUnknownSettings(raw)
   return ok({
     policy: policyResult.value,
+    ...(unknownSettings.length > 0 ? { unknownSettings } : {}),
     ...(verify !== undefined ? { verify } : {}),
     ...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
@@ -396,7 +497,10 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(nested !== undefined ? { nested } : {}),
     ...(breakGlassLabels !== undefined ? { breakGlassLabels } : {}),
     ...(reuseApprovalOnSameIntent !== undefined ? { reuseApprovalOnSameIntent } : {}),
+    ...(raw.allowSkipReview !== undefined ? { allowSkipReview: raw.allowSkipReview } : {}),
+    ...(skipProseOnly !== undefined ? { skipProseOnly } : {}),
     ...(outsideAuthors !== undefined ? { outsideAuthors } : {}),
+    ...(optionalChecks !== undefined ? { optionalChecks } : {}),
     ...(licenseKey !== undefined ? { licenseKey } : {}),
   })
 }
@@ -638,6 +742,8 @@ export function mergeNestedRepoPulldConfig(
     ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
     ...(mergedAutoRepair !== undefined ? { autoRepair: mergedAutoRepair } : {}),
     ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
+    ...(inherit && parent.allowSkipReview === false ? { allowSkipReview: false } : {}),
+    ...(inherit && parent.skipProseOnly === false ? { skipProseOnly: false } : {}),
     sourcePolicyFiles: sources,
   }
 }
@@ -756,6 +862,9 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
       ...(mergedAutoRepair !== undefined ? { autoRepair: mergedAutoRepair } : {}),
       ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
       ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
+      ...(next.allowSkipReview === false ? { allowSkipReview: false } : {}),
+      // One folder that wants a review is enough.
+      skipProseOnly: acc.skipProseOnly === true && next.skipProseOnly === true,
       sourcePolicyFiles: [...new Set([...(acc.sourcePolicyFiles ?? []), ...(next.sourcePolicyFiles ?? [])])],
     }
   }
@@ -781,6 +890,34 @@ function ancestorDirectoriesForPaths(touchedPaths: readonly string[]): string[] 
 }
 
 export type PolicyFileReader = (relativePath: string) => Promise<Result<string | null, TaskFailure>>
+
+export function gitHubPolicyReader(github: GitHubRestHelper, repoPath: string, commitSha: string): PolicyFileReader {
+  return async (relativePath) => {
+    const normalized = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
+    if (!normalized)
+      return err({ _tag: 'Configuration', message: `Invalid repository policy path: ${relativePath}.` })
+    const encodedPath = normalized.split('/').map(encodeURIComponent).join('/')
+    const res = await github.request('read', `${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`)
+    if (res._tag === 'Err') {
+      if (res.error.status === 404)
+        return ok(null)
+      return err(res.error)
+    }
+    const obj = githubObject(res.value.data)
+    if (!obj || Array.isArray(res.value.data) || obj.type !== 'file')
+      return err({ _tag: 'Configuration', message: `${normalized} at ${commitSha.slice(0, 7)} must be a regular file.` })
+    if (typeof obj.size !== 'number' || !Number.isFinite(obj.size) || obj.size < 0 || obj.size > MAX_PULLD_CONFIG_FILE_BYTES)
+      return err({ _tag: 'Configuration', message: `${normalized} exceeds the ${MAX_PULLD_CONFIG_FILE_BYTES} byte limit.` })
+    if (obj.size === 0)
+      return ok('')
+    if (obj.encoding !== 'base64' || typeof obj.content !== 'string')
+      return err({ _tag: 'Configuration', message: `${normalized} at ${commitSha.slice(0, 7)} returned unsupported content encoding.` })
+    const decoded = Buffer.from(obj.content.replaceAll(/\s+/g, ''), 'base64')
+    if (decoded.byteLength > MAX_PULLD_CONFIG_FILE_BYTES)
+      return err({ _tag: 'Configuration', message: `${normalized} exceeds the ${MAX_PULLD_CONFIG_FILE_BYTES} byte limit.` })
+    return ok(decoded.toString('utf8'))
+  }
+}
 
 /**
  * Loads root and nested subdirectory `.pulld.yaml` policies using a caller-supplied
@@ -815,6 +952,7 @@ export async function loadEffectiveRepoPulldConfigFromReader(
     return ok(rootConfig)
 
   const parsedByDir = new Map<string, RepoPulldConfig>()
+  const unknownSettings = [...parsedRoot.unknownSettings ?? []]
   for (const dir of ancestorDirs) {
     const relPath = `${dir}/${PULLD_CONFIG_FILENAME}`
     const layerFile = await readLayer(relPath)
@@ -828,6 +966,7 @@ export async function loadEffectiveRepoPulldConfigFromReader(
         ...parsed.value,
         sourcePolicyFiles: [relPath],
       })
+      unknownSettings.push(...(parsed.value.unknownSettings ?? []).map(name => `${name} (${relPath})`))
     }
   }
 
@@ -864,9 +1003,11 @@ export async function loadEffectiveRepoPulldConfigFromReader(
     perFileConfigs.push(effective)
   }
 
-  const combined = combineEffectiveRepoPulldConfigs(perFileConfigs)
+  const { optionalChecks: _nested, ...combined } = combineEffectiveRepoPulldConfigs(perFileConfigs)
   return ok({
     ...combined,
+    ...(rootConfig.optionalChecks ? { optionalChecks: rootConfig.optionalChecks } : {}),
+    ...(unknownSettings.length > 0 ? { unknownSettings } : {}),
     policy: {
       ...combined.policy,
       mergeRisk: {

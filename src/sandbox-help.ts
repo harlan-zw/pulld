@@ -9,6 +9,10 @@ export interface SandboxProblem {
   command?: string
   /** What the command does, or the way out without one. */
   note?: string
+  /** The machine is a container. Someone who runs a service there cannot go outside of it. */
+  inContainer?: true
+  /** The way out needs another PATH. A service keeps the PATH from the day of its installation. */
+  changesPath?: true
 }
 
 /** What this check asks the machine. */
@@ -68,10 +72,12 @@ export function blocksNestedSandbox(system = THIS_SYSTEM): boolean {
 function explainAppArmor(program: string, system: LinuxSystem): SandboxProblem {
   // The rule names one path, so it cannot help a copy somewhere else.
   if (!['/usr/bin/bwrap', '/bin/bwrap'].includes(program)) {
-    return {
-      detail: `AppArmor blocks this copy of Bubblewrap: ${program}.`,
-      note: 'Ubuntu\'s own rule allows only /usr/bin/bwrap. Put /usr/bin first in your PATH, and try again.',
-    }
+    const problem = { detail: `AppArmor blocks this copy of Bubblewrap: ${program}.`, changesPath: true } as const
+    const rule = 'Ubuntu\'s own rule allows only /usr/bin/bwrap.'
+    const allowed = system.find('bwrap', '/usr/bin')
+    return allowed
+      ? { ...problem, note: `${rule} Put /usr/bin first in your PATH, and try again.` }
+      : { ...problem, command: INSTALL_WITH_APT, note: `${rule} This installs it. Also put /usr/bin first in your PATH.` }
   }
   const ready = RULES.find(file => system.read(file) !== undefined)
   const turnOn = `sudo apparmor_parser -r ${ready ?? RULE}`
@@ -100,7 +106,7 @@ function explainAppArmor(program: string, system: LinuxSystem): SandboxProblem {
 
 function explainLinux(path: string | undefined, system: LinuxSystem): SandboxProblem {
   const insideContainer: SandboxProblem | undefined = isContainer(system)
-    ? { detail: 'The sandbox for reviews can\'t start inside this container.', note: 'Open a terminal on the machine itself, outside the container, and try again there.' }
+    ? { detail: 'The sandbox for reviews can\'t start inside this container.', note: 'Open a terminal on the machine itself, outside the container, and try again there.', inContainer: true }
     : undefined
   const program = system.find('bwrap', path)
   if (!program) {

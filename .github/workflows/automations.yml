@@ -156,7 +156,11 @@ on:
 
 jobs:
   automation:
-    runs-on: ubuntu-24.04
+    # Only scheduled or manually dispatched runs in a private repository may use its dedicated runner.
+    runs-on: >-
+      ${{ github.event.repository.private == true &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          vars.PULLD_MONITOR_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 35
     permissions:
       id-token: write
@@ -176,6 +180,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Setup Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+
       - name: Detect package manager
         id: pkg-manager
         shell: bash
@@ -192,11 +201,6 @@ jobs:
           else
             echo "manager=none" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: 24
 
       - name: Checkout Pulld runtime at pinned workflow SHA
         id: pulld-runtime
@@ -383,16 +387,26 @@ jobs:
           echo "lazy_verify_deps=${LAZY_VERIFY_DEPS}" >> "$GITHUB_OUTPUT"
 
       - name: Ensure bubblewrap for isolated automation and verify
+        id: bwrap
         if: ${{ steps.prepare.outputs.needs_bwrap == 'true' }}
         shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          if ! command -v bwrap >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
+          if [ "${RUNNER_ENVIRONMENT}" != "self-hosted" ]; then
+            if ! command -v bwrap >/dev/null 2>&1; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
+            fi
+            if command -v bwrap >/dev/null 2>&1 && ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+            fi
           fi
-          if command -v bwrap >/dev/null 2>&1 && ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
-          fi
-          if ! command -v bwrap >/dev/null 2>&1 || ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+          if command -v bwrap >/dev/null 2>&1 && bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ "${RUNNER_ENVIRONMENT}" = "self-hosted" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Bubblewrap is unavailable on this self-hosted runner; running automation install, collect, and verify directly inside the runner container with a sanitized environment."
+          else
             echo "::error::Bubblewrap PID namespace isolation is required for isolated automation and patch verification."
             exit 1
           fi
@@ -405,11 +419,12 @@ jobs:
 
       - name: Install verify dependencies
         id: install-deps
-        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && steps.pkg-manager.outputs.manager != 'none' }}
+        if: ${{ (steps.prepare.outputs.needs_verify_deps == 'true' || (runner.environment == 'self-hosted' && steps.bwrap.outputs.available != 'true' && steps.prepare.outputs.lazy_verify_deps == 'true' && steps.prepare.outputs.needs_pnpm_setup == 'true')) && steps.pkg-manager.outputs.manager != 'none' }}
         shell: bash
         env:
           PKG_MANAGER: ${{ steps.pkg-manager.outputs.manager }}
           HAS_COLLECT_COMMAND: ${{ inputs.collect-command != '' && 'true' || 'false' }}
+          BWRAP_AVAILABLE: ${{ runner.environment == 'self-hosted' && steps.bwrap.outputs.available || 'true' }}
           GITHUB_ENV: /dev/null
           GITHUB_PATH: /dev/null
         run: |
@@ -554,28 +569,66 @@ jobs:
           fi
           BWRAP_ARGS+=(--chdir "$INSTALL_TARGET" --)
           run_isolated() {
-            env -i \
-              PATH="$PATH" \
-              HOME="/tmp/pulld-verify-home" \
-              USER="${USER:-runner}" \
-              LANG="${LANG:-C.UTF-8}" \
-              TMPDIR=/tmp \
-              TMP=/tmp \
-              TEMP=/tmp \
-              CI=true \
-              XDG_CACHE_HOME=/tmp/pulld-verify-cache \
-              XDG_CONFIG_HOME=/tmp/pulld-verify-config \
-              XDG_STATE_HOME=/tmp/pulld-verify-state \
-              XDG_DATA_HOME=/tmp/pulld-verify-data \
-              XDG_RUNTIME_DIR=/tmp/pulld-verify-runtime \
-              COREPACK_HOME=/tmp/pulld-verify-corepack \
-              npm_config_cache=/tmp/pulld-verify-npm-cache \
-              pnpm_config_store_dir=/tmp/pulld-verify-pnpm-store \
-              pnpm_config_manage_package_manager_versions=false \
-              pnpm_config_verify_deps_before_run=false \
-              GITHUB_ENV=/dev/null \
-              GITHUB_PATH=/dev/null \
-              bwrap "${BWRAP_ARGS[@]}" bash -c "$1"
+            if [ "${BWRAP_AVAILABLE:-true}" != "false" ]; then
+              env -i \
+                PATH="$PATH" \
+                HOME="/tmp/pulld-verify-home" \
+                USER="${USER:-runner}" \
+                LANG="${LANG:-C.UTF-8}" \
+                TMPDIR=/tmp \
+                TMP=/tmp \
+                TEMP=/tmp \
+                CI=true \
+                XDG_CACHE_HOME=/tmp/pulld-verify-cache \
+                XDG_CONFIG_HOME=/tmp/pulld-verify-config \
+                XDG_STATE_HOME=/tmp/pulld-verify-state \
+                XDG_DATA_HOME=/tmp/pulld-verify-data \
+                XDG_RUNTIME_DIR=/tmp/pulld-verify-runtime \
+                COREPACK_HOME=/tmp/pulld-verify-corepack \
+                npm_config_cache=/tmp/pulld-verify-npm-cache \
+                pnpm_config_store_dir=/tmp/pulld-verify-pnpm-store \
+                pnpm_config_manage_package_manager_versions=false \
+                pnpm_config_verify_deps_before_run=false \
+                GITHUB_ENV=/dev/null \
+                GITHUB_PATH=/dev/null \
+                bwrap "${BWRAP_ARGS[@]}" bash -c "$1"
+            else
+              mkdir -p \
+                /tmp/pulld-verify-home \
+                /tmp/pulld-verify-cache \
+                /tmp/pulld-verify-config \
+                /tmp/pulld-verify-state \
+                /tmp/pulld-verify-data \
+                /tmp/pulld-verify-runtime \
+                /tmp/pulld-verify-corepack \
+                /tmp/pulld-verify-npm-cache \
+                /tmp/pulld-verify-pnpm-store
+              (
+                cd "$INSTALL_TARGET"
+                env -i \
+                  PATH="$PATH" \
+                  HOME="/tmp/pulld-verify-home" \
+                  USER="${USER:-runner}" \
+                  LANG="${LANG:-C.UTF-8}" \
+                  TMPDIR=/tmp \
+                  TMP=/tmp \
+                  TEMP=/tmp \
+                  CI=true \
+                  XDG_CACHE_HOME=/tmp/pulld-verify-cache \
+                  XDG_CONFIG_HOME=/tmp/pulld-verify-config \
+                  XDG_STATE_HOME=/tmp/pulld-verify-state \
+                  XDG_DATA_HOME=/tmp/pulld-verify-data \
+                  XDG_RUNTIME_DIR=/tmp/pulld-verify-runtime \
+                  COREPACK_HOME=/tmp/pulld-verify-corepack \
+                  npm_config_cache=/tmp/pulld-verify-npm-cache \
+                  pnpm_config_store_dir=/tmp/pulld-verify-pnpm-store \
+                  pnpm_config_manage_package_manager_versions=false \
+                  pnpm_config_verify_deps_before_run=false \
+                  GITHUB_ENV=/dev/null \
+                  GITHUB_PATH=/dev/null \
+                  bash -c "$1"
+              )
+            fi
           }
           if [ "$PKG_MANAGER" = "pnpm" ]; then
             if ! run_isolated 'pnpm install --frozen-lockfile'; then
@@ -695,8 +748,10 @@ jobs:
               mkdir -p "$(dirname "${STAGE_DEPS_DIR}/${rel_nm}")"
               # Copy to fresh inodes (breaking any hard links from STAGE_DIR) before mounting read-only during collection.
               cp -R -P --preserve=mode --no-preserve=links "$nm_dir" "${STAGE_DEPS_DIR}/${rel_nm}"
-              rm -rf "$nm_dir"
-              mkdir -p "$nm_dir"
+              if [ "${BWRAP_AVAILABLE:-true}" != "false" ]; then
+                rm -rf "$nm_dir"
+                mkdir -p "$nm_dir"
+              fi
             done < <(find "$STAGE_DIR" -name node_modules -type d -prune -print0)
             # Snapshot untracked pre-collection `.nuxt` directories generated by postinstall (`nuxt prepare`)
             # outside STAGE_DIR so verification has the prepared Nuxt build metadata without trusting collector writes.
@@ -767,6 +822,7 @@ jobs:
           COLLECT_STAGE_NM_MANIFEST: ${{ steps.install-deps.outputs.stage_nm_manifest }}
           COLLECT_SCRIPT_ENV: ${{ inputs.script-env }}
           PULLD_GITHUB_RUNS_SNAPSHOT_PATH: ${{ steps.collect-github-runs.outputs.snapshot_path }}
+          BWRAP_AVAILABLE: ${{ runner.environment == 'self-hosted' && steps.bwrap.outputs.available || 'true' }}
           GITHUB_ENV: /dev/null
           GITHUB_PATH: /dev/null
         run: |
@@ -1339,10 +1395,30 @@ jobs:
             const outFd = fs.openSync(process.env.COLLECT_OUTPUT_FILE, "w")
             let exitCode = 1
             try {
-              const res = spawnSync("bwrap", bwrapArgs, {
-                env: cleanEnv,
-                stdio: ["ignore", outFd, outFd],
-              })
+              let res
+              if (process.env.BWRAP_AVAILABLE !== "false") {
+                res = spawnSync("bwrap", bwrapArgs, {
+                  env: cleanEnv,
+                  stdio: ["ignore", outFd, outFd],
+                })
+              }
+              else {
+                for (const tmpDir of [
+                  "/tmp/pulld-collect-home",
+                  "/tmp/pulld-collect-cache",
+                  "/tmp/pulld-collect-config",
+                  "/tmp/pulld-collect-state",
+                  "/tmp/pulld-collect-data",
+                  "/tmp/pulld-collect-runtime",
+                ]) {
+                  fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 })
+                }
+                res = spawnSync("bash", ["-c", process.env.COLLECT_COMMAND], {
+                  cwd: collectRoot,
+                  env: cleanEnv,
+                  stdio: ["ignore", outFd, outFd],
+                })
+              }
               exitCode = typeof res.status === "number" ? res.status : 1
             }
             finally {
@@ -1801,8 +1877,8 @@ jobs:
           INPUT_TOOLS: ${{ inputs.tools }}
           INPUT_TOOL_SECRETS: ${{ secrets.tool-secrets }}
           INPUT_VERIFY: ${{ inputs.verify }}
-          INPUT_LAZY_VERIFY_DEPS: ${{ steps.prepare.outputs.lazy_verify_deps }}
-          INPUT_REQUIRE_BWRAP: 'true'
+          INPUT_LAZY_VERIFY_DEPS: ${{ runner.environment == 'self-hosted' && steps.bwrap.outputs.available != 'true' && 'false' || steps.prepare.outputs.lazy_verify_deps }}
+          INPUT_REQUIRE_BWRAP: ${{ runner.environment == 'self-hosted' && steps.bwrap.outputs.available != 'true' && 'false' || 'true' }}
           INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}
           INPUT_WAIT_FOR_DAEMON_SEC: ${{ inputs.wait-for-daemon }}
           INPUT_CONTEXT_FILE: /tmp/pulld-schedule-context.json

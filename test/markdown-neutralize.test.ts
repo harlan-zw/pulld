@@ -352,8 +352,6 @@ describe('publisher outbound markdown neutralization', () => {
     const overviewPost = posted.find(p => p.url.includes('/issues/30/comments'))
     const overviewBody = String(overviewPost?.body.body ?? '')
     expect(overviewBody).toContain(formatOverviewMarker(30))
-    expect(overviewBody).toContain('`@pulld review`')
-    expect(overviewBody).toContain('`@pulld repair`')
     expect(overviewBody).not.toContain(`@${ZWSP}pulld`)
     expect(overviewBody).toContain(`@${ZWSP}bob`)
     expect(overviewBody).toContain(`F${ZWSP}ixes #32`)

@@ -63,6 +63,36 @@ export async function readGeneratedMarks(workspaceDir: string, baseRef: string, 
   return marked
 }
 
+/** Reads what changed between two commits: for each file, its content before and after. */
+export async function readChangedContent(workspaceDir: string, from: string, to: string): Promise<Map<string, string>> {
+  const { stdout } = await execFileAsync('git', ['diff', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', '-z', from, to], { cwd: workspaceDir, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  const fields = stdout.split('\0')
+  return new Map(fields.flatMap((field, i) => field.startsWith(':') && fields[i + 1] ? [[fields[i + 1]!, field] as const] : []))
+}
+
+/**
+ * Names the files that a pull request changes only because it merged the default branch, which its base branch does not have yet.
+ * The change must be the one that the default branch made: the same content before, and the same content after, and still the same
+ * at the newest commit of the default branch. The same content alone proves nothing, because a backport has it too. Any doubt
+ * returns no file, and then the review reads them all.
+ */
+export async function readMergedFiles(workspaceDir: string, { baseSha, headSha, defaultSha, includeSuperseded = false }: { baseSha: string, headSha: string, defaultSha: string, includeSuperseded?: boolean }): Promise<Set<string> | undefined> {
+  const git = (...args: string[]) => execFileAsync('git', args, { cwd: workspaceDir, encoding: 'utf8' }).then(({ stdout }) => stdout.trim())
+  return (async () => {
+    const start = await git('merge-base', baseSha, headSha)
+    const [before, after] = await Promise.all([git('merge-base', start, defaultSha), git('merge-base', headSha, defaultSha)])
+    // Without a merge there is nothing to find. Two histories that cross can also give an older commit as the end.
+    if (before === after || await git('merge-base', before, after) !== before)
+      return new Set<string>()
+    const [here, there, later] = await Promise.all([
+      readChangedContent(workspaceDir, start, headSha),
+      readChangedContent(workspaceDir, before, after),
+      includeSuperseded || after === defaultSha ? new Map<string, string>() : readChangedContent(workspaceDir, after, defaultSha),
+    ])
+    return new Set([...here].flatMap(([path, content]) => there.get(path) === content && !later.has(path) ? [path] : []))
+  })().catch(() => undefined)
+}
+
 /** Keep subprocess execution outside the relay's review publisher. */
 export const verifyGitCommitRangeBinaryStatus: typeof checkCommitRangeBinaryStatus = (workspaceDir, baseSha, headSha, runGit) =>
   checkCommitRangeBinaryStatus(workspaceDir, baseSha, headSha, runGit ?? (async (args, cwd) => {
