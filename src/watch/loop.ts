@@ -240,14 +240,14 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     move(entry, { _tag: 'Unposted', review, reason: posted.error.message, retryAt, tries: tries + 1 })
   }
 
-  const startNext = (now: number): void => {
+  const startNext = (now: number, checkedRepositories?: ReadonlySet<string>): void => {
     if (running)
       return
     if (state.pause && state.pause.until <= now)
       delete state.pause
     if (state.today.date !== localDate(now))
       state.today = { date: localDate(now), started: 0 }
-    const readable = new Set(state.repositories.filter(item => item.problem === undefined).map(item => item.name))
+    const readable = new Set(state.repositories.filter(item => item.problem === undefined && (!checkedRepositories || checkedRepositories.has(item.name))).map(item => item.name))
     const due = state.pullRequests
       .filter(entry => open.has(keyOf(entry)) && readable.has(entry.repository) && (dueAt(entry) ?? Infinity) <= now)
       .sort(compareTurns)
@@ -304,7 +304,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       return
     const targets: WatchEventTarget[] = state.pullRequests
       .filter(entry => open.has(keyOf(entry)))
-      .toSorted(compareTurns)
+      .toSorted((a, b) => Number(b.progress._tag === 'Reviewing') - Number(a.progress._tag === 'Reviewing') || compareTurns(a, b))
       .map(({ repository, number, url }) => ({ repository, number, url }))
     eventStream.sync(targets)
   }
@@ -338,14 +338,14 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       }
       if (signal.aborted)
         break
-      syncEventTargets()
       if (firstCheck)
         onEvent?.({ _tag: 'FirstCheck', open: open.size })
       firstCheck = false
       const checked = Date.now()
       nextFullPollAt = fullPoll ? checked + POLL_MS : Math.min(nextFullPollAt, checked + POLL_MS)
       shortenWaits(state, checked)
-      startNext(checked)
+      startNext(checked, fullPoll ? undefined : new Set(repositoriesToCheck.map(repository => repository.name)))
+      syncEventTargets()
       save(state)
       if (!running && until !== undefined && checked >= until)
         return { _tag: 'Ended' }

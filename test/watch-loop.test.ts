@@ -793,4 +793,97 @@ describe('pulldemon watch: gh event listen wakeups', () => {
     await pass(0)
     await ended
   })
+
+  it('keeps the currently reviewing pull request first in event targets when many PRs are open', async () => {
+    for (let number = 1; number <= 12; number++)
+      world.push(number, `a${number}`, { pushedAt: START - (20 - number) * MINUTE })
+    world.reviewMs = 10 * MINUTE
+    const synced: WatchEventTarget[][] = []
+    const controller = new AbortController()
+    const state = createWatchState([REPO], 20, Date.now())
+    const ended = runWatch({
+      state,
+      save: next => writeWatchState(world.path, next),
+      poll: world.poll,
+      steps: world.steps,
+      signal: controller.signal,
+      createEventStream: () => ({
+        sync: targets => synced.push([...targets]),
+        close: () => {},
+      }),
+    })
+
+    await pass(5 * SECOND)
+    expect(world.reviews).toHaveLength(1)
+    expect(synced.at(-1)![0]!.number).toBe(world.reviews[0]!.number)
+
+    controller.abort()
+    await pass(0)
+    await ended
+  })
+
+  it('does not start a review in an unchecked repository after a partial event poll', async () => {
+    const otherRepo = 'acme/docs'
+    let emitEvent: ((event: PullRequestEvent) => void) | undefined
+    const controller = new AbortController()
+    const state = createWatchState([REPO, otherRepo], 20, Date.now())
+    const docsPull: OpenPullRequest = {
+      number: 9,
+      title: 'Docs change',
+      url: `https://github.com/${otherRepo}/pull/9`,
+      draft: false,
+      headSha: sha('dd'),
+      baseRef: 'main',
+      pushedAt: START - 70 * SECOND,
+      owner: { _tag: 'Yours' },
+    }
+    const started: string[] = []
+    let delayRepoPoll = false
+    const ended = runWatch({
+      state,
+      save: next => writeWatchState(world.path, next),
+      poll: async (repository) => {
+        if (repository === REPO && delayRepoPoll)
+          await new Promise(resolve => setTimeout(resolve, 2 * SECOND))
+        return repository === REPO
+          ? ok({ _tag: 'Changed', pullRequests: [] })
+          : ok({ _tag: 'Changed', pullRequests: [docsPull] })
+      },
+      steps: {
+        review: async (request) => {
+          started.push(request.repository)
+          return ok({ result: { _tag: 'Clear' }, headSha: request.headSha, baseSha: sha('base'), body: 'ok' })
+        },
+        post: async () => ok({}),
+      },
+      signal: controller.signal,
+      createEventStream: (onEvent) => {
+        emitEvent = onEvent
+        return { sync: () => {}, close: () => {} }
+      },
+    })
+
+    // First poll discovers docsPull with 20s left in its 90s quiet window.
+    // An event for REPO arrives at 19s and REPO's poll finishes at 21s (after docsPull is due),
+    // without polling otherRepo.
+    await pass(19 * SECOND)
+    delayRepoPoll = true
+    emitEvent!({
+      type: 'com.github.pull_request.head.changed.v1',
+      repository: REPO,
+      number: 1,
+      url: `https://github.com/${REPO}/pull/1`,
+    })
+    await pass(2 * SECOND)
+    expect(started).toEqual([])
+
+    // Once the next full poll checks otherRepo, the review starts cleanly.
+    delayRepoPoll = false
+    await pass(MINUTE)
+    expect(started).toEqual([otherRepo])
+
+    controller.abort()
+    await pass(0)
+    await ended
+  })
 })
