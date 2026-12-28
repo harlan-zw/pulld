@@ -30,6 +30,8 @@ export interface FakeGitHubState {
   refusals?: number
   /** When true, `gh` has no login for the server. */
   signedOut?: boolean
+  /** Path to a JSONL file streamed by `gh event listen --follow` in tests. */
+  eventStreamFile?: string
   /** GitHub API path to JSON answer. */
   api: Record<string, unknown>
   /** GitHub API path to patch text. */
@@ -109,6 +111,28 @@ if (args[1] === 'graphql') {
 if (args[0] === 'auth') {
   process.stdout.write(args[2] === 'get' ? state.credential : '')
   process.exit(0)
+}
+if (args[0] === 'event' && args[1] === 'listen') {
+  if (!state.eventStreamFile) {
+    process.stderr.write('unknown command "event" for "gh"\\n')
+    process.exit(1)
+  }
+  const { existsSync } = require('node:fs')
+  process.stderr.write('Listening for events.\\n')
+  let offset = 0
+  const flush = () => {
+    if (!existsSync(state.eventStreamFile))
+      return
+    const text = readFileSync(state.eventStreamFile, 'utf8')
+    if (text.length > offset) {
+      process.stdout.write(text.slice(offset))
+      offset = text.length
+    }
+  }
+  flush()
+  const timer = setInterval(flush, 25)
+  process.on('SIGTERM', () => { clearInterval(timer); process.exit(0) })
+  return
 }
 const isPullRequest = args.includes('repos/acme/app/pulls/7')
 if (isPullRequest && state.restPullRequest) {
