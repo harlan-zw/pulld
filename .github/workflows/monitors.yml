@@ -173,6 +173,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Setup Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+
       - name: Detect package manager
         id: pkg-manager
         shell: bash
@@ -189,11 +194,6 @@ jobs:
           else
             echo "manager=none" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: 24
 
       - name: Checkout Pulld runtime at pinned workflow SHA
         id: pulld-runtime
