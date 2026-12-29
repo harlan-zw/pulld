@@ -1,0 +1,66 @@
+name: Background service
+# `pulldemon watch --install` on real machines, with the real Claude Code, a made-up login and stand-ins
+# for GitHub and Anthropic. No model runs. The waits are real, so it takes about 30 minutes.
+# Not covered: a machine that really sleeps. Hosted Macs also run without System Integrity Protection.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/workflows/watch-service.yml
+      - src/watch.ts
+      - src/watch/**
+      - src/service.ts
+      - src/sandbox.ts
+      - src/sandbox-help.ts
+      - src/local-readiness.ts
+      - src/mac-login.ts
+      - src/drivers/claude*.ts
+      - test/watch-service.real.test.ts
+      - test/claude-login.real.test.ts
+      - test/fixtures/fake-anthropic.ts
+      - test/fixtures/fake-github.ts
+      - test/fixtures/own-keychain.ts
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  group: watch-service-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  service:
+    # A draft changes often, and only a few Macs run at once.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install Pulldemon like a person does
+        run: |
+          pnpm build
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          npm install --global "$RUNNER_TEMP"/pulldemon-*.tgz
+      - name: Use the background service
+        # One file after the other. Both change the default Keychain of a Mac, and on Ubuntu the first one installs Bubblewrap.
+        run: claude --version && pnpm test:run test/watch-service.real.test.ts && pnpm test:run test/claude-login.real.test.ts --testTimeout 120000
+        env:
+          PULLD_TEST_REAL_CLAUDE: '1'
+          PULLD_TEST_SERVICE: throwaway-machine
