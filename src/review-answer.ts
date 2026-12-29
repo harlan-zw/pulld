@@ -60,6 +60,7 @@ function dropStrayClosingDelimiters(raw: string, maxDrops = MAX_RECOVERABLE_STRA
   let inString = false
   let escaped = false
   let drops = 0
+  const nextName = /\s*,\s*"(?:[^"\\]|\\.)*"\s*:/y
 
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i]!
@@ -91,7 +92,10 @@ function dropStrayClosingDelimiters(raw: string, maxDrops = MAX_RECOVERABLE_STRA
 
     if (ch === '}' || ch === ']') {
       const expected = ch === '}' ? '{' : '['
-      if (stack.length > 0 && stack[stack.length - 1] === expected) {
+      // A list holds no names. So a name after this brace belongs to the object that the brace closes too early.
+      nextName.lastIndex = i + 1
+      const closesTooEarly = ch === '}' && stack.at(-2) === '[' && nextName.test(raw)
+      if (stack.length > 0 && stack[stack.length - 1] === expected && !closesTooEarly) {
         stack.pop()
         out += ch
       }
