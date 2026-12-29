@@ -3602,7 +3602,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       })
     : undefined
 
-  const completeCheckRun = async (ending: ReviewEnding, { title, summary }: CheckText, review?: string): Promise<boolean> => {
+  const completeCheckRun = async (ending: ReviewEnding, { title, summary }: CheckText, review?: string, repairId?: string): Promise<boolean> => {
     await progressProjector?.stop()
     if (checkRunId === undefined || !derivedAppAuth)
       return true
@@ -3621,12 +3621,13 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     )
     const traceText = renderAgentTraceDetails(agentTrace, actionPrivateDetails.length > 0 ? actionPrivateDetails : undefined)
     const combinedCheckText = [review, harnessText, traceText].filter((part): part is string => Boolean(part)).join('\n\n')
+    const externalId = repairId ?? (ending.untilClosed && effectivePrNumber !== undefined ? openProblemMark(effectivePrNumber) : undefined)
     const patched = await githubRest('check', `${repoPath}/check-runs/${checkRunId}`, {
       method: 'PATCH',
       body: {
         status: 'completed',
         conclusion: CONCLUSIONS[ending.check],
-        ...(ending.untilClosed && effectivePrNumber !== undefined ? { external_id: openProblemMark(effectivePrNumber) } : {}),
+        ...(externalId ? { external_id: externalId } : {}),
         completed_at: new Date().toISOString(),
         ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
         output: {
@@ -6318,13 +6319,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
             needsReview: reviewOnly ? undefined : securityCheckSkipped ? 'the separate security check did not run' : rejectsChange || shown?.verdict === 'dismiss' ? 'the reviewer does not want this change as it is' : undefined,
             risk: governance.riskFlag && [governance.riskFlag.reason && redactSecrets(governance.riskFlag.reason, currentScrubOpts()), notRead].filter(Boolean).join(' '),
           })
+      let repairId: string | undefined
       if (ending.is !== 'partly reviewed' && shown?.verdict === 'blocked' && shown.id && effectivePrNumber
         && trigger === 'pr_review' && verifiedReviewInputs && verifiedPolicyBaseSha && effectivePolicyBaseBranch) {
         const outcome = repairOutcome(effectiveAutoRepair, autoRepairSummary)
         const revision = { headSha: options.headSha, baseSha: verifiedPolicyBaseSha, baseRef: effectivePolicyBaseBranch }
-        check.summary = `${repairMarker(revision, effectivePrNumber, shown.id, outcome)}\n\n${check.summary}`
+        repairId = repairMarker(revision, effectivePrNumber, shown.id, outcome, !!ending.untilClosed)
       }
-      await completeCheckRun(ending, check)
+      await completeCheckRun(ending, check, undefined, repairId)
       if (ending.label || !shown?.id || !verifiedReviewInputs)
         await reviewLabels?.set(ending.label ?? null)
       else

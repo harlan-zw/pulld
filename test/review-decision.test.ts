@@ -199,17 +199,17 @@ const check = {
   conclusion: 'failure',
   completed_at: '2026-01-01T00:00:04Z',
 }
-function summary(outcome: string) {
-  return `<!-- pulld:repair:v1:7:3:${revision.headSha}:${revision.baseSha}:main:${outcome} -->\n\nFix the problem.`
+function checkId(outcome: string) {
+  return `pulld:open-problem:pr-7:repair:v1:3:${revision.baseSha}:main:${outcome}`
 }
 
 it.each(['disabled', 'skipped', 'failed', 'no_push', 'pushed'])('reports %s without clearing a blocker', (repair) => {
-  const checkRun = { ...check, output: { summary: summary(repair) } }
+  const checkRun = { ...check, external_id: checkId(repair) }
   expect(resolvePullRequestReview({ ...input, comments: [blocked], checkRun })).toMatchObject({ verdict: 'blocked', repair })
 })
 
 it('keeps the repair on the reviewed commit after the branch moves', () => {
-  const checkRun = { ...check, output: { summary: summary('pushed') } }
+  const checkRun = { ...check, external_id: checkId('pushed') }
   const decision = resolvePullRequestReview({ ...input, headSha: 'c'.repeat(40), comments: [blocked], checkRun })
   expect(decision).toMatchObject({ status: 'stale', previousBlocker: { commentId: 3 } })
   expect(decision).not.toHaveProperty('repair')
@@ -222,14 +222,21 @@ it.each([
   { status: 'in_progress' },
   { conclusion: 'success' },
   { completed_at: '2026-01-01T00:00:01Z' },
-  { output: { summary: summary('fixed') } },
-  { output: { summary: summary('pushed').replace(':main:', ':release:') } },
-  { output: { summary: summary('pushed').replace(revision.baseSha, revision.headSha) } },
-  { output: { summary: summary('pushed').replace(':7:3:', ':8:3:') } },
-  { output: { summary: summary('pushed').replace(':7:3:', ':7:4:') } },
-  { output: { summary: `Trace\n${summary('pushed')}` } },
+  { external_id: checkId('fixed') },
+  { external_id: checkId('pushed').replace(':main:', ':release:') },
+  { external_id: checkId('pushed').replace(revision.baseSha, revision.headSha) },
+  { external_id: checkId('pushed').replace('pr-7:', 'pr-8:') },
+  { external_id: checkId('pushed').replace(':3:', ':4:') },
+  { external_id: checkId('pushed:failed') },
 ])('ignores unrelated or stale repair evidence %j', (changes) => {
-  const checkRun = { ...check, output: { summary: summary('pushed') }, ...changes }
+  const checkRun = { ...check, external_id: checkId('pushed'), ...changes }
   const request = { ...input, comments: [blocked] }
   expect(resolvePullRequestReview({ ...request, checkRun })).toEqual(resolvePullRequestReview(request))
+})
+
+it('never takes repair evidence from reviewer diagnostics', () => {
+  const summary = `<!-- pulld:repair:v1:7:3:${revision.headSha}:${revision.baseSha}:main:pushed -->\n\nFix the problem.`
+  const checkRun = { ...check, output: { summary } }
+  const decision = resolvePullRequestReview({ ...input, comments: [blocked], checkRun })
+  expect(decision).not.toHaveProperty('repair')
 })

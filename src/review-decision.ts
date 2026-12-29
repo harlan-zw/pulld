@@ -1,6 +1,7 @@
 import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { TrustedStateAuthorOptions } from './publisher/types.ts'
 import type { ReviewVerdict } from './review-format.ts'
+import { openProblemMark } from './action/show-ending.ts'
 import { blocksMerge, hasFailedPartial, hasRequestWithoutFinding, isFinished, readResultMarker } from './core/result.ts'
 import { githubId, githubObject } from './github-auth.ts'
 import { isReviewAuthor } from './publisher/types.ts'
@@ -40,8 +41,28 @@ export type PullRequestReview
     | { status: 'completed', verdict: ReviewVerdict, commentId: number, problems: readonly StoredProblem[], revision: ReviewRevision, repair?: RepairOutcome }
     | { status: 'stale' | 'incomplete' | 'waiting' | 'reviewing' | 'skipped', commentId: number, previousBlocker?: Blocker }
 
-export function repairMarker(revision: ReviewRevision, prNumber: number, commentId: number, outcome: RepairOutcome) {
-  return `<!-- pulld:repair:v1:${prNumber}:${commentId}:${revision.headSha}:${revision.baseSha}:${encodeURIComponent(revision.baseRef)}:${outcome} -->`
+export function repairMarker(revision: ReviewRevision, prNumber: number, commentId: number, outcome: RepairOutcome, untilClosed: boolean) {
+  const mark = untilClosed ? openProblemMark(prNumber) : `pulld:review:pr-${prNumber}`
+  return `${mark}:repair:v1:${commentId}:${revision.baseSha}:${encodeURIComponent(revision.baseRef)}:${outcome}`
+}
+
+function repairEvidence(id: unknown, prNumber: number) {
+  if (typeof id !== 'string')
+    return
+  const [mark, data, ...rest] = id.split(':repair:v1:')
+  const untilClosed = mark === openProblemMark(prNumber)
+  if (!data || rest.length || (!untilClosed && mark !== `pulld:review:pr-${prNumber}`))
+    return
+  const [comment, base, branch, status, ...extra] = data.split(':')
+  const outcome = outcomes.find(value => value === status)
+  if (!outcome || extra.length || !branch || !/^[1-9]\d*$/.test(comment ?? '') || !/^[a-f\d]{40}$/i.test(base ?? ''))
+    return
+  return { untilClosed, comment, base, branch, outcome }
+}
+
+/** Only an open problem can release a check when a person closes it. */
+export function followsOpenProblem(id: unknown, prNumber: number) {
+  return id === openProblemMark(prNumber) || repairEvidence(id, prNumber)?.untilClosed === true
 }
 
 /** Only the publisher's completed check can describe the repair. Never infer one from a round counter. */
@@ -56,11 +77,9 @@ function readRepair(input: PullRequestReviewInput, commentId: number, updatedAt:
     || !(Date.parse(updatedAt) <= Date.parse(run.completed_at))) {
     return
   }
-  const summary = githubObject(run.output)?.summary
-  if (typeof summary !== 'string')
-    return
-  const [marker] = summary.split(/\r?\n/, 1)
-  return outcomes.find(outcome => marker === repairMarker(input, input.prNumber, commentId, outcome))
+  const evidence = repairEvidence(run.external_id, input.prNumber)
+  if (evidence?.comment === String(commentId) && evidence.base === input.baseSha && evidence.branch === encodeURIComponent(input.baseRef))
+    return evidence.outcome
 }
 
 interface Overview {
