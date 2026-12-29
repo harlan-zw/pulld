@@ -60,8 +60,10 @@ import {
   parseMonitorsCliArgs,
   parseOnboardCliArgs,
   parseRelayCliArgs,
+  parseRetryCliArgs,
   parseServiceCliArgs,
   RELAY_HELP_TEXT,
+  RETRY_HELP_TEXT,
   SERVICE_HELP_TEXT,
 } from './cli-arguments.ts'
 import { collectRoutineContext } from './collectors.ts'
@@ -97,11 +99,13 @@ import { DEFAULT_PUBLIC_RELAY_URL, formatPulldLoginTextOutput, runPulldLogin } f
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
 import { createReportsBackend } from './reports/github.ts'
+import { formatReviewRetries, runReviewRetries } from './retry-reviews.ts'
 import { createProgressPrinter } from './review-progress.ts'
 import { explainMissingSandbox } from './sandbox-help.ts'
 import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   checkServiceCopy,
+  defaultServiceExec,
   describeOutcome,
   explainOldServiceFile,
   findReinstallCommand,
@@ -1082,6 +1086,44 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       stdout(`Fleet digest ${outcome.value.action} (${ref}): ${outcome.value.needsYouPrs.length} PR(s) need attention, ${outcome.value.trackingIssues.length} tracking issue(s).\n`)
     }
     return 0
+  }
+
+  if (args[0] === 'retry') {
+    const parsedRetry = parseRetryCliArgs(args.slice(1))
+    if (parsedRetry._tag === 'Err')
+      return emitError(parsedRetry.error, args.includes('--json'))
+    const { help, json, dryRun, botName, socketPath: askedSocket } = parsedRetry.value
+    if (help) {
+      stdout(RETRY_HELP_TEXT)
+      return 0
+    }
+    const socketPath = askedSocket ? resolve(cwd, askedSocket) : resolveDefaultControlSocketPath(env)
+    const daemon = await requestControl({ path: socketPath, command: 'status', args: {}, timeoutMs: 5000 })
+    if (daemon === null)
+      return emitError({ _tag: 'Transient', message: `No local Pulld daemon is running at ${socketPath}. Run this on the machine that reviews.` }, json)
+    if (daemon._tag === 'Err')
+      return emitError(daemon.error, json)
+
+    const exec = deps.exec ?? defaultServiceExec
+    const login = env.PULLD_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim()
+      || await Promise.resolve().then(() => exec('gh', ['auth', 'token'])).then(answer => answer.exitCode === 0 ? answer.stdout.trim() : '').catch(() => '')
+    if (!login)
+      return emitError({ _tag: 'Authorization', message: 'This command needs the GitHub CLI, signed in. Run: gh auth login' }, json)
+    const githubApiUrl = env.GITHUB_API_URL?.trim() || undefined
+    const outcome = await runReviewRetries({
+      repos: parsedRetry.value.repos ?? env.PULLD_FLEET_REPOS,
+      daemon: daemon.value as unknown as DaemonControlStatus,
+      exec,
+      dryRun,
+      token: login,
+      ...(botName ? { actorLogin: botName } : {}),
+      ...(githubApiUrl ? { githubApiUrl } : {}),
+      fetch: fetchFn,
+    })
+    if (outcome._tag === 'Err')
+      return emitError(outcome.error, json)
+    stdout(json ? `${JSON.stringify(outcome.value)}\n` : formatReviewRetries(outcome.value))
+    return outcome.value.ok ? 0 : 1
   }
 
   const watchRepos = args[0] === 'watch' ? parseWatchArguments(args.slice(1)) : undefined

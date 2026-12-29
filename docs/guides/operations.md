@@ -534,7 +534,19 @@ The `retryablePrs` list uses the latest trusted overview for each open, non-draf
 The action records a retry only when it can verify the review inputs and update the working comment.
 The digest checks the head commit, base commit and base branch again.
 Check `warnings` for incomplete scans. Missing comments can also leave reviews out of this list.
-When capacity returns, request a fresh review on the current revision. The digest never starts a review.
+The digest never starts a review.
+
+To start those reviews, run this on the machine that reviews. It needs the GitHub CLI, signed in as a person who can run Actions there.
+
+```bash
+pulld retry --repos owner/repo-a,owner/repo-b --dry-run
+pulld retry --repos owner/repo-a,owner/repo-b
+```
+
+If your own GitHub App writes the reviews, add `--bot-name "my-app[bot]"`.
+Each call starts only as many reviews as the machine can do now, so call it again until nothing waits.
+A timer that calls it every ten minutes is enough. It starts nothing while reviews are paused or used up for today.
+It leaves a run alone after five attempts, because then a person must look.
 
 Pulldemon reads up to ten pages each for open PRs, changed files, comments and tracking issues.
 If a read fails or more pages remain, the digest shows **Partial scan**.
