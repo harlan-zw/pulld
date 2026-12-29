@@ -5,8 +5,8 @@ const FORMATS: Record<Exclude<SafeOutputType, 'post_review'>, string> = {
   reply_review_comment: '{"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}',
   set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
   propose_patch: [
-    'To update an open pull request, name it and no base: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","targetPrNumber":<int>}',
-    '  To open a new pull request, use this form instead: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","branchName":"<optional branch>","baseBranch":"<parent-branch>","draft":false}',
+    'To update an open pull request, name it and no base: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<unified diff>","targetPrNumber":<int>}',
+    '  To open a new pull request, use this form instead: {"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<unified diff>","branchName":"<optional branch>","baseBranch":"<parent-branch>","draft":false}',
   ].join('\n'),
   create_issue: '{"type":"create_issue","title":"<title>","body":"<markdown>","labels":["<label>"]}',
   upsert_issue: '{"type":"upsert_issue","stateKey":"<key>","title":"<title>","body":"<markdown>","state":"open"|"closed","labels":["<label>"]}',

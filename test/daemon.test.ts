@@ -3445,6 +3445,7 @@ describe('startPulldDaemon', () => {
 
   it('fails closed when propose_patch omits diff while preserving legitimate empty proposals array as succeeded', async () => {
     const sockets: MockWebSocket[] = []
+    const prompts: string[] = []
     let turnIndex = 0
     const outputs = [
       '```pulld-proposals\n{"proposals":[{"type":"propose_patch","title":"Fix bug","body":"Details"}]}\n```',
@@ -3454,7 +3455,10 @@ describe('startPulldDaemon', () => {
     const driver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
-      run: async () => ok({ finalText: outputs[turnIndex++] ?? '', proposals: [] }),
+      run: async (ctx) => {
+        prompts.push(ctx.systemPrompt)
+        return ok({ finalText: outputs[turnIndex++] ?? '', proposals: [] })
+      },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
 
@@ -3496,6 +3500,8 @@ describe('startPulldDaemon', () => {
           f._tag === 'DaemonEvent' && f.jobId === 'job-omitted-diff-01' && f.event.type === 'job.completed',
       )
       expect(omittedDiffCompleted?.event.type).toBe('job.completed')
+      expect(prompts[0]).toContain('must include a unified `diff`')
+      expect(prompts[0]).not.toMatch(/omit `diff`|optional unified diff|auto-captured/)
       if (omittedDiffCompleted?.event.type === 'job.completed') {
         expect(omittedDiffCompleted.event.status).toBe('failed')
         expect(omittedDiffCompleted.event.message).toContain('propose_patch')
@@ -4024,6 +4030,7 @@ describe('startPulldDaemon', () => {
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
       run: async (ctx: DriverRunContext) => {
         expect(ctx.sandbox.gitBaseline).toBeDefined()
+        expect(ctx.systemPrompt).toContain('omit `diff`')
         expect(existsSync(join(ctx.sandbox.workspaceDir, '.git'))).toBe(false)
         await writeFile(join(ctx.sandbox.workspaceDir, 'hello.ts'), 'export const greeting = "hello"\n', 'utf8')
         await writeFile(join(ctx.sandbox.workspaceDir, '.pulld-ignore.txt'), 'metadata\n', 'utf8')

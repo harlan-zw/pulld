@@ -527,6 +527,7 @@ function buildSystemPrompt(
   allowedOutputs: readonly SafeOutputType[],
   allowedTools: readonly string[],
   toolDescriptors: readonly ToolDescriptor[],
+  canCaptureDiff: boolean,
   maxToolCalls?: number,
   extraRules?: string,
 ): string {
@@ -538,7 +539,7 @@ function buildSystemPrompt(
       ...(toolDescriptors.length > 0 ? { toolDescriptors: [...toolDescriptors] } : {}),
     },
     extraRules,
-    maxToolCalls !== undefined ? { maxToolCalls } : undefined,
+    { canCaptureDiff, ...(maxToolCalls !== undefined ? { maxToolCalls } : {}) },
   )
 }
 
@@ -2088,7 +2089,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
       const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, agentTrustTier)
       const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, agentTrustTier)
-      const buildJobSystemPrompt = async ({ paths, sandboxBackend }: PreparedSandbox): Promise<string> => {
+      const buildJobSystemPrompt = async ({ paths, sandboxBackend, gitBaseline }: PreparedSandbox): Promise<string> => {
         const displayRoot = sandboxBackend === 'docker' ? DOCKER_GUEST_AGENT_CONFIG_DIR : undefined
         const operator = job.trustTier === 'trusted'
           ? await loadOperatorSandboxContext(paths.agentConfigDir, displayRoot)
@@ -2108,6 +2109,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           clampedOutputs,
           clampedTools,
           clampedDescriptors,
+          (gitBaseline ?? paths.gitBaseline) !== undefined,
           job.limits.maxToolCalls,
           [operatorRules, baseRules].filter(Boolean).join('\n\n') || undefined,
         )
