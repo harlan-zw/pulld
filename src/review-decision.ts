@@ -18,6 +18,8 @@ export interface PullRequestReviewInput extends ReviewRevision {
   prNumber: number
   /** REST issue comments for this pull request, across all pages. */
   comments: readonly unknown[]
+  /** The latest GitHub review check, for the outcome of a repair on a blocked review. */
+  checkRun?: unknown
   complete: boolean
   /** Use the configured publisher. An empty object selects GitHub Actions. */
   trust: TrustedStateAuthorOptions
@@ -29,11 +31,37 @@ interface Blocker {
   problems: readonly StoredProblem[]
 }
 
+const outcomes = ['disabled', 'skipped', 'failed', 'no_push', 'pushed'] as const
+export type RepairOutcome = typeof outcomes[number]
+
 export type PullRequestReview
   = | { status: 'unverified', reason: string }
     | { status: 'missing' }
-    | { status: 'completed', verdict: ReviewVerdict, commentId: number, problems: readonly StoredProblem[], revision: ReviewRevision }
+    | { status: 'completed', verdict: ReviewVerdict, commentId: number, problems: readonly StoredProblem[], revision: ReviewRevision, repair?: RepairOutcome }
     | { status: 'stale' | 'incomplete' | 'waiting' | 'reviewing' | 'skipped', commentId: number, previousBlocker?: Blocker }
+
+export function repairMarker(revision: ReviewRevision, prNumber: number, commentId: number, outcome: RepairOutcome) {
+  return `<!-- pulld:repair:v1:${prNumber}:${commentId}:${revision.headSha}:${revision.baseSha}:${encodeURIComponent(revision.baseRef)}:${outcome} -->`
+}
+
+/** Only the publisher's completed check can describe the repair. Never infer one from a round counter. */
+function readRepair(input: PullRequestReviewInput, commentId: number, updatedAt: unknown) {
+  const run = githubObject(input.checkRun)
+  if (!run || run.name !== 'pulld / review' || run.head_sha !== input.headSha
+    || run.status !== 'completed' || run.conclusion !== 'failure'
+    || !githubId(input.trust.appId) || githubObject(run.app)?.id !== input.trust.appId) {
+    return
+  }
+  if (typeof updatedAt !== 'string' || typeof run.completed_at !== 'string'
+    || !(Date.parse(updatedAt) <= Date.parse(run.completed_at))) {
+    return
+  }
+  const summary = githubObject(run.output)?.summary
+  if (typeof summary !== 'string')
+    return
+  const [marker] = summary.split(/\r?\n/, 1)
+  return outcomes.find(outcome => marker === repairMarker(input, input.prNumber, commentId, outcome))
+}
 
 interface Overview {
   body: string
@@ -195,7 +223,9 @@ export function resolvePullRequestReview(input: PullRequestReviewInput): PullReq
   // Existing status replies can still describe older comments by their wording.
   if (verdict !== 'incomplete' && !blocksMerge(verdict) && !readResultMarker(body))
     return { status: 'incomplete', commentId, ...prior }
-  if (verdict !== 'incomplete')
-    return { status: 'completed', verdict: verdict.result, commentId, problems: previous?.problems ?? verdict.problems, revision }
+  if (verdict !== 'incomplete') {
+    const repair = verdict.result === 'blocked' ? readRepair(input, commentId, selected.updated_at) : undefined
+    return { status: 'completed', verdict: verdict.result, commentId, problems: previous?.problems ?? verdict.problems, revision, ...(repair ? { repair } : {}) }
+  }
   return { status: unfinishedState(result), commentId, ...prior }
 }

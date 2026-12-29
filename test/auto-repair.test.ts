@@ -1,7 +1,7 @@
 import type { ActionWebSocket } from '../src/action.ts'
 import type { ReviewFindingProposal, SafeOutputProposal } from '../src/protocol.ts'
 import { execFile } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -13,6 +13,7 @@ import {
   evaluateAutoRepairHandoff,
   evaluatePostReviewGovernance,
 } from '../src/action/router.ts'
+import { resolvePullRequestReview } from '../src/index.ts'
 import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../src/presets/policy.ts'
 import { createSafeOutputsPublisher, validateProposalPolicy } from '../src/publisher.ts'
@@ -528,31 +529,39 @@ describe('runAction automatic repair handoff integration', () => {
         'preset: balanced\nverify: pnpm test\nallowPushToPrBranch: true\nautoRepair: true\n',
         'utf8',
       )
-      await writeFile(join(workspaceDir, 'src.txt'), 'hello\n', 'utf8')
+      await mkdir(join(workspaceDir, 'src'))
+      await writeFile(join(workspaceDir, 'src/token.ts'), 'hello\n', 'utf8')
       await execFileAsync('git', ['add', '.'], { cwd: workspaceDir })
       await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'chore: init'], { cwd: workspaceDir })
       const prBaseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspaceDir })).stdout.trim()
       await execFileAsync('git', ['remote', 'add', 'origin', bareRemoteDir], { cwd: workspaceDir })
       await execFileAsync('git', ['push', '-u', 'origin', 'main'], { cwd: workspaceDir })
       await execFileAsync('git', ['checkout', '-b', 'feat/token-fix'], { cwd: workspaceDir })
-      await writeFile(join(workspaceDir, 'src.txt'), 'hello buggy\n', 'utf8')
-      await execFileAsync('git', ['add', 'src.txt'], { cwd: workspaceDir })
+      await writeFile(join(workspaceDir, 'src/token.ts'), 'hello buggy\n', 'utf8')
+      await execFileAsync('git', ['add', 'src/token.ts'], { cwd: workspaceDir })
       await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'feat: token parser'], { cwd: workspaceDir })
       await execFileAsync('git', ['push', '-u', 'origin', 'feat/token-fix'], { cwd: workspaceDir })
       const prHeadSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspaceDir })).stdout.trim()
 
       const submittedJobs: Array<Record<string, unknown>> = []
       const postedOverviewBodies: string[] = []
+      let completedCheck: Record<string, unknown> | undefined
       const verifyCalls: Array<{ round: number, verifyCommand: string, baseRef?: string }> = []
 
       const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         const method = init?.method ?? 'GET'
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+        if (method === 'POST' && url.endsWith('/check-runs'))
+          return Response.json({ id: 88 }, { status: 201 })
+        if (method === 'PATCH' && url.endsWith('/check-runs/88')) {
+          if (body.status === 'completed')
+            completedCheck = body
+          return Response.json({ id: 88 })
+        }
         if (method === 'GET' && url.includes('/pulls/55/files')) {
           return new Response(JSON.stringify([
-            { filename: 'src/token.ts', status: 'modified', additions: 8, deletions: 2 },
-            { filename: 'test/token.test.ts', status: 'modified', additions: 10, deletions: 0 },
+            { filename: 'src/token.ts', status: 'modified', additions: 1, deletions: 1 },
           ]), { status: 200 })
         }
         if (method === 'GET' && url.includes('/issues/55/comments'))
@@ -591,9 +600,9 @@ describe('runAction automatic repair handoff integration', () => {
       }) as unknown as typeof globalThis.fetch
 
       const repairPatchDiff = [
-        'diff --git a/src.txt b/src.txt',
-        '--- a/src.txt',
-        '+++ b/src.txt',
+        'diff --git a/src/token.ts b/src/token.ts',
+        '--- a/src/token.ts',
+        '+++ b/src/token.ts',
         '@@ -1 +1 @@',
         '-hello buggy',
         '+hello fixed',
@@ -619,6 +628,12 @@ describe('runAction automatic repair handoff integration', () => {
         },
         skipSnapshot: true,
         githubToken: 'ghs_test_token',
+        appAuth: {
+          appId: 42,
+          token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+          identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
+          invalidate: () => {},
+        },
         relayToken: 'static-client-token',
         fetch: fetchFn,
         onLog: () => {},
@@ -718,6 +733,23 @@ describe('runAction automatic repair handoff integration', () => {
       expect(verifyCalls).toEqual([
         { round: 1, verifyCommand: 'pnpm test', baseRef: 'feat/token-fix' },
       ])
+      const decision = resolvePullRequestReview({
+        prNumber: 55,
+        headSha: prHeadSha,
+        baseSha: prBaseSha,
+        baseRef: 'main',
+        trust: { appId: 42 },
+        complete: true,
+        comments: [{
+          id: 5501,
+          updated_at: '2020-01-01T00:00:00Z',
+          body: postedOverviewBodies.at(-1),
+          performed_via_github_app: { id: 42 },
+          user: { login: 'pulld-bot[bot]' },
+        }],
+        checkRun: { ...completedCheck, name: 'pulld / review', app: { id: 42 }, head_sha: prHeadSha },
+      })
+      expect(decision).toMatchObject({ status: 'completed', verdict: 'blocked', repair: state === 'closed' ? 'failed' : 'pushed' })
       if (state === 'closed') {
         expect(res).toMatchObject({ value: { autoRepair: { status: 'error', pushedToPrBranch: false } } })
         if (res._tag === 'Ok')

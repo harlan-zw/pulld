@@ -190,3 +190,39 @@ it.each([{ baseRef: 'other' }, { baseSha: 'c'.repeat(40) }, { headSha: 'd'.repea
 it.each(['ready', 'review', 'delicate', 'dismiss'])('retains the %s verdict for the exact revision', (verdict) => {
   expect(resolvePullRequestReview({ ...input, comments: [comment(verdict, 2)] })).toMatchObject({ status: 'completed', verdict })
 })
+
+const check = {
+  name: 'pulld / review',
+  head_sha: revision.headSha,
+  app: { id: 123 },
+  status: 'completed',
+  conclusion: 'failure',
+  completed_at: '2026-01-01T00:00:04Z',
+}
+function summary(outcome: string) {
+  return `<!-- pulld:repair:v1:7:3:${revision.headSha}:${revision.baseSha}:main:${outcome} -->\n\nFix the problem.`
+}
+
+it.each(['disabled', 'skipped', 'failed', 'no_push', 'pushed'])('reports %s without clearing a blocker', (repair) => {
+  const checkRun = { ...check, output: { summary: summary(repair) } }
+  expect(resolvePullRequestReview({ ...input, comments: [blocked], checkRun })).toMatchObject({ verdict: 'blocked', repair })
+})
+
+it.each([
+  { app: { id: 999 } },
+  { name: 'some other check' },
+  { head_sha: revision.baseSha },
+  { status: 'in_progress' },
+  { conclusion: 'success' },
+  { completed_at: '2026-01-01T00:00:01Z' },
+  { output: { summary: summary('fixed') } },
+  { output: { summary: summary('pushed').replace(':main:', ':release:') } },
+  { output: { summary: summary('pushed').replace(revision.baseSha, revision.headSha) } },
+  { output: { summary: summary('pushed').replace(':7:3:', ':8:3:') } },
+  { output: { summary: summary('pushed').replace(':7:3:', ':7:4:') } },
+  { output: { summary: `Trace\n${summary('pushed')}` } },
+])('ignores unrelated or stale repair evidence %j', (changes) => {
+  const checkRun = { ...check, output: { summary: summary('pushed') }, ...changes }
+  const request = { ...input, comments: [blocked] }
+  expect(resolvePullRequestReview({ ...request, checkRun })).toEqual(resolvePullRequestReview(request))
+})

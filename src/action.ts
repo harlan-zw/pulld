@@ -33,6 +33,7 @@ import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions }
 import type { ReviewFacts } from './publisher/review-comment.ts'
 import type { SafePublisherOptions } from './publisher/types.ts'
 import type { ZeroTouchEventInput } from './repo-policy.ts'
+import type { RepairOutcome } from './review-decision.ts'
 import type { ObserveShadowMarkerState, PartialReview, RepairLineageState, ReviewCapacityReason, ReviewRetry, ReviewRiskFlag, ReviewScoreBreakdown, WorkingStatus } from './review-format.ts'
 import type { SkipDecision } from './skip-review.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
@@ -206,6 +207,7 @@ import {
   TRIAGE_TRIGGER_LABEL,
 } from './repo-policy.ts'
 import { reviewContext } from './review-context.ts'
+import { repairMarker } from './review-decision.ts'
 import { fitReviewDiff, isBuiltFile, isGeneratedPath, LARGE_DIFF_CHARS, readingOrder, readOwnerMarks } from './review-diff.ts'
 import { quoteAnswer } from './review-findings.ts'
 import {
@@ -381,6 +383,14 @@ export interface AutoRepairRunSummary {
   message?: string
   published: PublishedOutput[]
   verifyRounds: VerifyRoundSummary[]
+}
+
+function repairOutcome(enabled: boolean, run: AutoRepairRunSummary | undefined): RepairOutcome {
+  if (!run)
+    return enabled ? 'skipped' : 'disabled'
+  if (run.pushedToPrBranch)
+    return 'pushed'
+  return run.status === 'failed' || run.status === 'error' ? 'failed' : 'no_push'
 }
 
 export interface DeferredCompletionInfo {
@@ -6296,7 +6306,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
 
     if (ending) {
       const repair = autoRepairSummary && `Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds}`
-      await completeCheckRun(ending, ending.is === 'partly reviewed'
+      const check = ending.is === 'partly reviewed'
         ? describePartialCheck(ending, partialReview, shown?.title, rerunInstruction)
         : describeReviewedCheck(ending, {
             title: shown?.title,
@@ -6307,7 +6317,14 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
               : [autoRepairSummary ? `${repair} finished with status "${autoRepairSummary.status}".` : skippedRepairReason, reviewOnly ? 'Push a fix.' : 'Push a fix, or say why the problem is fine.'].filter(Boolean).join(' '),
             needsReview: reviewOnly ? undefined : securityCheckSkipped ? 'the separate security check did not run' : rejectsChange || shown?.verdict === 'dismiss' ? 'the reviewer does not want this change as it is' : undefined,
             risk: governance.riskFlag && [governance.riskFlag.reason && redactSecrets(governance.riskFlag.reason, currentScrubOpts()), notRead].filter(Boolean).join(' '),
-          }))
+          })
+      if (ending.is !== 'partly reviewed' && shown?.verdict === 'blocked' && shown.id && effectivePrNumber
+        && trigger === 'pr_review' && verifiedReviewInputs && verifiedPolicyBaseSha && effectivePolicyBaseBranch) {
+        const outcome = repairOutcome(effectiveAutoRepair, autoRepairSummary)
+        const revision = { headSha: options.headSha, baseSha: verifiedPolicyBaseSha, baseRef: effectivePolicyBaseBranch }
+        check.summary = `${repairMarker(revision, effectivePrNumber, shown.id, outcome)}\n\n${check.summary}`
+      }
+      await completeCheckRun(ending, check)
       if (ending.label || !shown?.id || !verifiedReviewInputs)
         await reviewLabels?.set(ending.label ?? null)
       else
