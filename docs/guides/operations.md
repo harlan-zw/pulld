@@ -36,6 +36,27 @@ A failed retry can carry a `previousBlocker`. It still needs attention.
 If trusted reviews disagree, the result is `unverified`.
 Read the revision again before acting. Check CI and merge requirements separately.
 
+To see what happened to a blocked review, also pass `checkRun`.
+Use the latest `pulld / review` check from the configured App on this commit.
+If the check is still running, wait for it to finish.
+The optional `decision.repair` field reports the outcome for this review.
+
+| Outcome | Meaning |
+| --- | --- |
+| `disabled` | Automatic repair was off. |
+| `skipped` | Pulldemon skipped the repair. Read the check for details. |
+| `failed` | The repair failed. |
+| `no_push` | The attempt ended without a push. |
+| `pushed` | Pulldemon pushed a patch. Wait for a review of the new commit. |
+
+If the field is absent, the outcome is unknown. A push alone never clears a finding.
+
+The repair belongs to the commit that had the problem.
+For example, a review of commit A can push commit B.
+To inspect that repair, pass A’s head SHA, base SHA, base branch and check with its matching review comment.
+Only that decision can report `pushed`. Once the comment changes, you may need the earlier review record.
+For a merge decision, read B instead. The review of A is stale for B.
+
 ## Read a review result in GitHub Actions
 
 A successful job can skip review. Use the outputs from the [composite action](../../action.yml) or [reusable workflow](../../.github/workflows/pulld.yml).

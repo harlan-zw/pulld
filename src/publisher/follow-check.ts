@@ -9,7 +9,7 @@ import { endReview } from '../core/ending.ts'
 import { isFinished } from '../core/result.ts'
 import { hasOpenBlocker } from '../core/settle.ts'
 import { githubObject } from '../github-auth.ts'
-import { reviewComments, selectOverview } from '../review-decision.ts'
+import { followsOpenProblem, reviewComments, selectOverview } from '../review-decision.ts'
 import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, readFinishedReview, readReviewResult } from '../review-format.ts'
 import { err, ok } from '../types.ts'
 import { readClosed, readEarlierComment, readReviewThreads, recallProblems } from './earlier.ts'
@@ -44,7 +44,7 @@ export async function followOpenProblems({ github, graphql, appAuth, repoPath, o
   const mark = openProblemMark(prNumber)
   const passes = check?.conclusion === 'success' || check?.conclusion === 'neutral'
   // A running review reads the problems itself. A check that is red for another reason needs a review.
-  if (check?.status !== 'completed' || (isOpenedAgain ? !passes : check.external_id !== mark || passes))
+  if (check?.status !== 'completed' || (isOpenedAgain ? !passes : !followsOpenProblem(check.external_id, prNumber) || passes))
     return ok(undefined)
 
   const [comment, threads] = await Promise.all([readEarlierComment(github, repoPath, prNumber, trustOptions), readReviewThreads(graphql, { owner, name, number: prNumber })])

@@ -1,6 +1,7 @@
 import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { TrustedStateAuthorOptions } from './publisher/types.ts'
 import type { ReviewVerdict } from './review-format.ts'
+import { openProblemMark } from './action/show-ending.ts'
 import { blocksMerge, hasFailedPartial, hasRequestWithoutFinding, isFinished, readResultMarker } from './core/result.ts'
 import { githubId, githubObject } from './github-auth.ts'
 import { isReviewAuthor } from './publisher/types.ts'
@@ -18,6 +19,8 @@ export interface PullRequestReviewInput extends ReviewRevision {
   prNumber: number
   /** REST issue comments for this pull request, across all pages. */
   comments: readonly unknown[]
+  /** The latest GitHub review check, for the outcome of a repair on a blocked review. */
+  checkRun?: unknown
   complete: boolean
   /** Use the configured publisher. An empty object selects GitHub Actions. */
   trust: TrustedStateAuthorOptions
@@ -29,11 +32,55 @@ interface Blocker {
   problems: readonly StoredProblem[]
 }
 
+const outcomes = ['disabled', 'skipped', 'failed', 'no_push', 'pushed'] as const
+export type RepairOutcome = typeof outcomes[number]
+
 export type PullRequestReview
   = | { status: 'unverified', reason: string }
     | { status: 'missing' }
-    | { status: 'completed', verdict: ReviewVerdict, commentId: number, problems: readonly StoredProblem[], revision: ReviewRevision }
+    | { status: 'completed', verdict: ReviewVerdict, commentId: number, problems: readonly StoredProblem[], revision: ReviewRevision, repair?: RepairOutcome }
     | { status: 'stale' | 'incomplete' | 'waiting' | 'reviewing' | 'skipped', commentId: number, previousBlocker?: Blocker }
+
+export function repairMarker(revision: ReviewRevision, prNumber: number, commentId: number, outcome: RepairOutcome, untilClosed: boolean) {
+  const mark = untilClosed ? openProblemMark(prNumber) : `pulld:review:pr-${prNumber}`
+  return `${mark}:repair:v1:${commentId}:${revision.baseSha}:${encodeURIComponent(revision.baseRef)}:${outcome}`
+}
+
+function repairEvidence(id: unknown, prNumber: number) {
+  if (typeof id !== 'string')
+    return
+  const [mark, data, ...rest] = id.split(':repair:v1:')
+  const untilClosed = mark === openProblemMark(prNumber)
+  if (!data || rest.length || (!untilClosed && mark !== `pulld:review:pr-${prNumber}`))
+    return
+  const [comment, base, branch, status, ...extra] = data.split(':')
+  const outcome = outcomes.find(value => value === status)
+  if (!outcome || extra.length || !branch || !/^[1-9]\d*$/.test(comment ?? '') || !/^[a-f\d]{40}$/i.test(base ?? ''))
+    return
+  return { untilClosed, comment, base, branch, outcome }
+}
+
+/** Only an open problem can release a check when a person closes it. */
+export function followsOpenProblem(id: unknown, prNumber: number) {
+  return id === openProblemMark(prNumber) || repairEvidence(id, prNumber)?.untilClosed === true
+}
+
+/** Only the publisher's completed check can describe the repair. Never infer one from a round counter. */
+function readRepair(input: PullRequestReviewInput, commentId: number, updatedAt: unknown) {
+  const run = githubObject(input.checkRun)
+  if (!run || run.name !== 'pulld / review' || run.head_sha !== input.headSha
+    || run.status !== 'completed' || run.conclusion !== 'failure'
+    || !githubId(input.trust.appId) || githubObject(run.app)?.id !== input.trust.appId) {
+    return
+  }
+  if (typeof updatedAt !== 'string' || typeof run.completed_at !== 'string'
+    || !(Date.parse(updatedAt) <= Date.parse(run.completed_at))) {
+    return
+  }
+  const evidence = repairEvidence(run.external_id, input.prNumber)
+  if (evidence?.comment === String(commentId) && evidence.base === input.baseSha && evidence.branch === encodeURIComponent(input.baseRef))
+    return evidence.outcome
+}
 
 interface Overview {
   body: string
@@ -195,7 +242,9 @@ export function resolvePullRequestReview(input: PullRequestReviewInput): PullReq
   // Existing status replies can still describe older comments by their wording.
   if (verdict !== 'incomplete' && !blocksMerge(verdict) && !readResultMarker(body))
     return { status: 'incomplete', commentId, ...prior }
-  if (verdict !== 'incomplete')
-    return { status: 'completed', verdict: verdict.result, commentId, problems: previous?.problems ?? verdict.problems, revision }
+  if (verdict !== 'incomplete') {
+    const repair = verdict.result === 'blocked' ? readRepair(input, commentId, selected.updated_at) : undefined
+    return { status: 'completed', verdict: verdict.result, commentId, problems: previous?.problems ?? verdict.problems, revision, ...(repair ? { repair } : {}) }
+  }
   return { status: unfinishedState(result), commentId, ...prior }
 }
