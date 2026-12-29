@@ -206,7 +206,7 @@ describe('pulldemon watch', () => {
     await github.save()
 
     const session = watch('acme/app')
-    await until(() => session.output.out.includes('issuecomment'))
+    await eventually(() => session.output.out.includes('issuecomment'))
     expect(reviews).toBe(1)
 
     // Land a new commit while the watcher is resting inside its 60-second poll window, then emit a push event.
@@ -220,7 +220,7 @@ describe('pulldemon watch', () => {
       data: { api_url: 'https://api.github.com/repos/acme/app/pulls/7' },
     })}\n`)
 
-    await until(() => reviews === 2)
+    await eventually(() => reviews === 2)
     await session.stop()
   })
 
@@ -342,13 +342,13 @@ Reviews stop when you log out of this machine. To keep them on, run:
 
   it('refuses reinstall when an existing unit file is present but a foreground watcher still owns the socket', async () => {
     const session = watch('acme/app')
-    await until(() => session.output.out.includes('GitHub answers.'))
+    await eventually(() => session.output.out.includes('GitHub answers.'))
     await mkdir(join(github.root, 'systemd/user'), { recursive: true })
     await writeFile(unit(), '[Unit]\nDescription=old\n')
 
     vi.useFakeTimers({ toFake: ['Date'] })
     const { output, code } = install(['acme/app', '--install'], { starts: false })
-    await until(() => ran.includes('loginctl show-user ana --property=Linger') || ran.length >= 4)
+    await eventually(() => ran.includes('loginctl show-user ana --property=Linger') || ran.length >= 4)
     vi.setSystemTime(Date.now() + 60_000)
     expect(await code).toBe(1)
     vi.useRealTimers()
@@ -371,7 +371,7 @@ Reviews stop when you log out of this machine. To keep them on, run:
         },
       },
     })
-    await until(() => ran.some(line => line.includes('systemctl --user show')))
+    await eventually(() => ran.some(line => line.includes('systemctl --user show')))
     vi.setSystemTime(Date.now() + 60_000)
     expect(await code).toBe(1)
     vi.useRealTimers()
