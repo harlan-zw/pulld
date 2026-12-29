@@ -523,6 +523,18 @@ describe('pulldemon watch: when a review cannot run', () => {
     expect(progress(session)).toMatchObject({ _tag: 'NotReviewed', cause: 'refused' })
   })
 
+  it('pays once for a review that ran out of time, and reads the next commit as usual', async () => {
+    world.push(1, 'aa', { pushedAt: START - HOUR })
+    world.onReview = () => world.reviews.length <= 1 ? { _tag: 'Transient', message: 'Time ran out after 30 minutes.', outOfTime: true } : undefined
+    const session = start()
+    await pass(5 * HOUR)
+    expect(world.reviews).toHaveLength(1)
+    expect(progress(session)).toMatchObject({ _tag: 'NotReviewed', cause: 'failed', reason: 'Time ran out after 30 minutes.' })
+    world.push(1, 'bb')
+    await pass(HOUR)
+    expect(progress(session)).toMatchObject({ _tag: 'Reviewed' })
+  })
+
   it('keeps a finished review when GitHub is down, and pays for it once', async () => {
     let down = true
     world.push(1, 'aa', { pushedAt: START - HOUR })
@@ -555,6 +567,20 @@ describe('pulldemon watch: when a review cannot run', () => {
     expect(world.posts).toHaveLength(1)
     expect(world.reviews).toHaveLength(1)
     expect(progress(session)).toMatchObject({ _tag: 'Reviewed', commentUrl: expect.any(String) })
+  })
+
+  it('never blames one pull request for a login that locks again and again', async () => {
+    // For example a Mac Keychain, which locks after every sleep. The setup check finds it before a review starts.
+    const locked = { _tag: 'Authorization', message: 'Your Keychain is locked. Sign in to this Mac.', beforeStart: true } as const
+    const session = start()
+    for (let round = 1; round <= 5; round++) {
+      world.push(1, `a${round}`, { pushedAt: Date.now() - HOUR })
+      world.push(2, `b${round}`, { pushedAt: Date.now() - 2 * HOUR })
+      const until = Date.now() + 45 * MINUTE
+      world.onReview = number => number === 1 && Date.now() < until ? locked : undefined
+      await pass(75 * MINUTE)
+      expect(progress(session, 1)).toMatchObject({ _tag: 'Reviewed' })
+    }
   })
 
   it('stops at the daily limit, and goes on the next day', async () => {
@@ -881,6 +907,43 @@ describe('pulldemon watch: gh event listen wakeups', () => {
     delayRepoPoll = false
     await pass(MINUTE)
     expect(started).toEqual([otherRepo])
+
+    controller.abort()
+    await pass(0)
+    await ended
+  })
+
+  it('still reviews verified pull requests while another pull request has unknown ownership', async () => {
+    const started: number[] = []
+    let owner2Resolved = false
+    const controller = new AbortController()
+    const state = createWatchState([REPO], 20, Date.now())
+    const ended = runWatch({
+      state,
+      save: next => writeWatchState(world.path, next),
+      poll: async () => ok({
+        _tag: 'Changed',
+        pullRequests: [
+          { number: 1, title: 'Mine', url: `https://github.com/${REPO}/pull/1`, draft: false, headSha: sha('aa'), baseRef: 'main', pushedAt: Date.now() - 2 * MINUTE, owner: { _tag: 'Yours' } },
+          { number: 2, title: 'Agent', url: `https://github.com/${REPO}/pull/2`, draft: false, headSha: sha('bb'), baseRef: 'main', pushedAt: Date.now() - 2 * MINUTE, owner: owner2Resolved ? { _tag: 'Yours' } : { _tag: 'Unknown' } },
+        ],
+      }),
+      steps: {
+        review: async (request) => {
+          started.push(request.number)
+          return ok({ result: { _tag: 'Clear' }, headSha: request.headSha, baseSha: sha('base'), body: 'ok' })
+        },
+        post: async () => ok({ url: 'https://github.com/acme/app/pull/1#issuecomment-1' }),
+      },
+      signal: controller.signal,
+    })
+
+    await pass(SECOND)
+    expect(started).toEqual([1])
+
+    owner2Resolved = true
+    await pass(MINUTE)
+    expect(started).toEqual([1, 2])
 
     controller.abort()
     await pass(0)

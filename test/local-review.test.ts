@@ -754,6 +754,27 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(stored?.problems).toMatchObject([{ summary: 'Wrong word', path: expect.stringMatching(/README\.md$/) }])
     expect(JSON.stringify(stored)).not.toContain(dir)
 
+    // The watcher runs with post: false and publishes renderedMarkdown later, so private paths must still be scrubbed.
+    const unpostedLocated = await runLocalReview({
+      prNumber: 42,
+      post: false,
+      driver: 'codex',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      unsafeNoSandbox: true,
+      drivers: [{
+        ...leakyDriver,
+        run: async () => ok({ finalText: '', proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [{ summary: 'Wrong word', proof: 'It says fixed.', severity: 'high', confidence: 95, path: `${dir}/README.md`, line: 1 }] }] }),
+      }],
+      exec: makeGhExec(),
+    })
+    expect(unpostedLocated._tag).toBe('Ok')
+    if (unpostedLocated._tag === 'Ok') {
+      const storedUnposted = readReviewResult(unpostedLocated.value.renderedMarkdown)
+      expect(storedUnposted?.problems).toMatchObject([{ summary: 'Wrong word', path: expect.stringMatching(/README\.md$/) }])
+      expect(JSON.stringify(storedUnposted)).not.toContain(dir)
+    }
+
     // 1b. When required branch context is missing or unreadable, withhold Ready (ciStatus pending/missing -> Review).
     requiredContextMode = 'missing_required'
     const missingRequiredRes = await runLocalReview({

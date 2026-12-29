@@ -16,8 +16,10 @@ export interface ReviewRequest {
   signal: AbortSignal
 }
 
-/** `limitConfirmed` means that the AI provider itself reported the limit. Other failures can use the same words. */
-export type ReviewFailure = TaskFailure & { limitConfirmed?: true }
+export type ReviewFailure = TaskFailure & {
+  /** This machine was not ready, so no review started. That is never the fault of one pull request. */
+  beforeStart?: true
+}
 
 /** The two steps that this loop does not own. A failed post never repeats the review. */
 export interface WatchSteps {
@@ -101,8 +103,9 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
   }
 
   const applySnapshot = (repository: WatchedRepository, found: OpenPullRequest[], now: number): void => {
-    const yours = found.filter(item => item.owner._tag !== 'SomeoneElse')
-    repository.others = found.length - yours.length
+    const yours = found.filter(item => item.owner._tag === 'Yours' || item.owner._tag === 'Excluded')
+    const unknown = new Set(found.filter(item => item.owner._tag === 'Unknown').map(item => keyOf({ repository: repository.name, number: item.number })))
+    repository.others = found.filter(item => item.owner._tag === 'SomeoneElse').length
     const seen = new Set(yours.map(item => keyOf({ repository: repository.name, number: item.number })))
 
     for (const item of yours) {
@@ -131,7 +134,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
 
     repository.known = true
 
-    for (const entry of state.pullRequests.filter(item => item.repository === repository.name && !seen.has(keyOf(item)))) {
+    for (const entry of state.pullRequests.filter(item => item.repository === repository.name && !seen.has(keyOf(item)) && !unknown.has(keyOf(item)))) {
       open.delete(keyOf(entry))
       if (entry.progress._tag === 'Reviewed' || entry.progress._tag === 'NotReviewed')
         continue
@@ -142,7 +145,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
         ? { _tag: 'Reviewed', result: entry.progress.review.result, at: now, unposted: entry.progress.review }
         : { _tag: 'NotReviewed', cause: 'closed', at: now, reason: 'It closed before the review finished.' })
     }
-    pruneClosed(state, entry => entry.repository !== repository.name || open.has(keyOf(entry)))
+    pruneClosed(state, entry => entry.repository !== repository.name || open.has(keyOf(entry)) || unknown.has(keyOf(entry)))
   }
 
   const setProblem = (repository: WatchedRepository, problem: WatchedRepository['problem']): void => {
@@ -190,13 +193,15 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       return stopAll(entry, now, { kind: 'limit', reason, until: resetsAt + RESET_MARGIN_MS })
     if (failure._tag === 'Capacity' && failure.limitConfirmed)
       return stopAll(entry, now, { kind: 'limitWithoutReset', reason, until: now + LIMIT_WITHOUT_RESET_MS })
+    if (failure.beforeStart)
+      return stopAll(entry, now, { kind: 'login', reason, until: now + LOGIN_RETRY_MS })
     if (failure._tag === 'Authorization') {
       const { at = now, isCause = false } = entry.lostLogin ?? {}
       entry.lostLogin = { at: now, isCause: isCause || (state.workedAt ?? 0) > at }
       if (!entry.lostLogin.isCause)
         return stopAll(entry, now, { kind: 'login', reason, until: now + LOGIN_RETRY_MS })
     }
-    if (failure._tag === 'ContentPolicy' || entry.attempts >= MAX_ATTEMPTS)
+    if (failure._tag === 'ContentPolicy' || failure.outOfTime || entry.attempts >= MAX_ATTEMPTS)
       move(entry, { _tag: 'NotReviewed', cause: failure._tag === 'ContentPolicy' ? 'refused' : 'failed', at: now, reason: failure.message })
     else
       move(entry, { _tag: 'Retrying', reason: failure.message, retryAt: now + RETRY_MS[entry.attempts - 1]! })

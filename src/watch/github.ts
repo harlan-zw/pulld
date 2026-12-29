@@ -3,7 +3,7 @@ import { githubObject } from '../github-auth.ts'
 import { err, ok } from '../types.ts'
 
 /** Whose pull request it is. `src/trust.ts` decides. The watcher only follows the answer. */
-export type Owner = { _tag: 'Yours' } | { _tag: 'Excluded', reason: string } | { _tag: 'SomeoneElse' }
+export type Owner = { _tag: 'Yours' } | { _tag: 'Excluded', reason: string } | { _tag: 'SomeoneElse' } | { _tag: 'Unknown' }
 
 export interface OpenPullRequest {
   number: number
@@ -152,8 +152,8 @@ export function createPullRequestPoller({ exec, repository, readOwner }: {
         return next
       answer = next.value
     }
-    // Keep the new ETag only now. After a half-read list, the next check must read it all again.
-    etag = first.value.headers.get('etag')
+    // Keep the new ETag only now. After a half-read list or an unresolved owner, the next check must read it all again.
+    etag = pullRequests.some(item => item.owner._tag === 'Unknown') ? undefined : first.value.headers.get('etag')
     return ok({ _tag: 'Changed', pullRequests })
   }
 }
