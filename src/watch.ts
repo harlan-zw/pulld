@@ -4,6 +4,7 @@ import type { WatchSettings } from './watch/settings.ts'
 import type { WatchCommandOptions } from './watch/setup.ts'
 import type { WatchState } from './watch/state.ts'
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { renameSync } from 'node:fs'
 import { requestControl, startControlServer } from './control.ts'
 import { localProfilePath } from './local-readiness.ts'
@@ -69,11 +70,16 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
     return err({ _tag: 'Configuration', message: `Can't watch yet. ${explainNotReady(ready.error)}` })
 
   let state: WatchState | undefined
+  const instanceId = randomUUID()
   const server = await startControlServer({
     path: paths.socket,
-    handle: async command => command === 'status' && state
-      ? ok(state as unknown as JsonValue)
-      : err({ _tag: 'Configuration', message: `The watcher does not know "${command}".` }),
+    handle: async (command) => {
+      if (command === 'identity' && state)
+        return ok({ id: instanceId, pid: process.pid })
+      if (command === 'status' && state)
+        return ok(state as unknown as JsonValue)
+      return err({ _tag: 'Configuration', message: `The watcher does not know "${command}".` })
+    },
   }).then(ok, (error: Error) => err<TaskFailure>({
     _tag: 'Configuration',
     message: /already running/.test(error.message) ? 'Pulldemon already watches on this machine. See it with: npx pulldemon status' : `Can't start: ${error.message}`,
@@ -144,6 +150,16 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
     stop.release()
     await server.value.close()
   }
+}
+
+/** Reads the running watcher's unique instance id and pid from its socket, or undefined when none answers. */
+export async function readWatchIdentity(env: NodeJS.ProcessEnv): Promise<{ id: string, pid: number } | undefined> {
+  const answer = await requestControl({ path: watchPaths(env).socket, command: 'identity', args: {}, timeoutMs: 2000 })
+  if (answer?._tag !== 'Ok' || !answer.value || typeof answer.value !== 'object' || Array.isArray(answer.value))
+    return undefined
+  if (typeof answer.value.id !== 'string' || typeof answer.value.pid !== 'number')
+    return undefined
+  return { id: answer.value.id, pid: answer.value.pid }
 }
 
 /** Asks the running watcher, or reads what the last one left. Undefined means that nobody ever watched here. */
