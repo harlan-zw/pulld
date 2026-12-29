@@ -1,0 +1,192 @@
+import type { ReviewResult } from '../src/core/result.ts'
+import { Buffer } from 'node:buffer'
+import { describe, expect, it } from 'vitest'
+import { formatResultMarker } from '../src/core/result.ts'
+import { resolvePullRequestReview } from '../src/index.ts'
+
+const revision = { headSha: 'a'.repeat(40), baseRef: 'main', baseSha: 'b'.repeat(40) }
+const trust = { appId: 123 }
+const input = { ...revision, prNumber: 7, trust, complete: true }
+function comment(result: string, id: number, full = true, partial = false) {
+  const marker = Buffer.from(JSON.stringify({ result, partial, problems: [] })).toString('base64')
+  const body = [
+    '<!-- pulld:overview:pr-7 -->',
+    ...full
+      ? [`<!-- pulld:reviewed-sha:${revision.headSha} -->`, `<!-- pulld:reviewed-base-sha:${revision.baseSha} -->`, '<!-- pulld:reviewed-base:main -->']
+      : [],
+    `<!-- pulld:result:v1:${marker} -->`,
+  ].join('\n')
+  return { body, id, updated_at: `2026-01-01T00:00:0${id}Z`, performed_via_github_app: { id: 123 }, user: { login: 'example[bot]' } }
+}
+
+const blocked = comment('blocked', 3)
+const waiting = comment('waiting', 1, false)
+const ready = comment('ready', 4)
+
+it.each([[waiting, blocked], [blocked, waiting]])('uses the completed review regardless of page order', (a, b) => {
+  expect(resolvePullRequestReview({ ...input, comments: [a, b] })).toMatchObject({ status: 'completed', verdict: 'blocked', commentId: 3 })
+})
+
+function retryWith(previous: string, id: number) {
+  const retry = comment('reviewing', id)
+  const marker = Buffer.from(JSON.stringify({ result: 'reviewing', problems: [], previous: { result: previous, problems: [] } })).toString('base64')
+  retry.body = retry.body.replace(/pulld:result:v1:\S+/, `pulld:result:v1:${marker}`)
+  return retry
+}
+
+it('keeps a blocker when a retry carries a retained SHA', () => {
+  expect(resolvePullRequestReview({ ...input, comments: [ready, retryWith('blocked', 5)] })).toMatchObject({
+    status: 'reviewing',
+    previousBlocker: { commentId: 5, verdict: 'blocked' },
+  })
+})
+
+it('keeps a blocker when a retry and Ready share a timestamp', () => {
+  const retry = { ...retryWith('blocked', 2), updated_at: ready.updated_at }
+  expect(resolvePullRequestReview({ ...input, comments: [ready, retry] })).toMatchObject({
+    status: 'reviewing',
+    previousBlocker: { commentId: 2, verdict: 'blocked' },
+  })
+})
+
+it('keeps a verified blocker when another retry remembers Ready', () => {
+  expect(resolvePullRequestReview({ ...input, comments: [blocked, retryWith('ready', 5)] })).toMatchObject({
+    status: 'reviewing',
+    previousBlocker: { commentId: 3, verdict: 'blocked' },
+  })
+})
+
+it.each(['reviewing', 'blocked'] as const)('keeps distinct open problems from both comments during %s', (result) => {
+  const problem = (letter: string) => ({ id: letter.repeat(64), summary: letter, confidence: 96, severity: 'high' as const, state: 'open' as const })
+  const first = { result: 'blocked' as const, problems: [problem('a')] }
+  const second = { result: 'blocked' as const, problems: [problem('b')] }
+  const initial = { ...blocked, body: blocked.body.replace(/<!-- pulld:result:.*$/, formatResultMarker(first)) }
+  const marker = formatResultMarker(result === 'reviewing' ? { result, previous: second, problems: [] } : second)
+  const later = { ...ready, body: ready.body.replace(/<!-- pulld:result:.*$/, marker) }
+  const moved = resolvePullRequestReview({ ...input, headSha: 'f'.repeat(40), comments: [initial, later] })
+  expect(moved).toMatchObject({ previousBlocker: { problems: expect.arrayContaining([problem('a'), problem('b')]) } })
+  const decision = resolvePullRequestReview({ ...input, comments: [initial, later] })
+  const problems = decision.status === 'completed' ? decision.problems : 'previousBlocker' in decision && decision.previousBlocker?.problems
+  expect(problems && problems.map(item => item.summary).sort()).toEqual(['a', 'b'])
+})
+
+describe('a problem with verified proof of a fix', () => {
+  const open = { id: 'a'.repeat(64), summary: 'First', severity: 'high' as const, confidence: 99, state: 'open' as const }
+  const fixed = { ...open, state: 'fixed' as const, commit: revision.headSha, proofLine: 17 }
+  const other = { ...open, id: 'b'.repeat(64), summary: 'Second' }
+  const original = { result: 'blocked' as const, problems: [open] }
+
+  function overview(id: number, review: ReviewResult) {
+    const entry = comment(review.result, id, !review.partial)
+    return { ...entry, body: entry.body.replace(/<!-- pulld:result:.*$/, formatResultMarker(review)) }
+  }
+
+  const verified = overview(3, { result: 'blocked', problems: [fixed, other] })
+
+  it.each([false, true])('keeps a later verified fix when a duplicate still lists the problem (reversed: %s)', (reverse) => {
+    const comments = [overview(2, original), verified]
+    const decision = resolvePullRequestReview({ ...input, comments: reverse ? comments.reverse() : comments })
+    expect(decision).toMatchObject({ status: 'completed', verdict: 'blocked', problems: expect.arrayContaining([fixed, other]) })
+  })
+
+  it.each(['reviewing', 'delicate'] as const)('ignores old evidence repeated by a %s retry after a verified fix', (result) => {
+    const retry = overview(4, { result, ...(result === 'delicate' ? { partial: true } : {}), problems: [], previous: original })
+    expect(resolvePullRequestReview({ ...input, comments: [verified, retry] })).toMatchObject({
+      previousBlocker: { problems: expect.arrayContaining([fixed, other]) },
+    })
+  })
+
+  it('reopens a verified problem when a later partial review raises it again', () => {
+    const partial = overview(4, { ...original, partial: true })
+    expect(resolvePullRequestReview({ ...input, comments: [verified, partial] })).toMatchObject({
+      status: 'incomplete',
+      previousBlocker: { problems: expect.arrayContaining([open, other]) },
+    })
+  })
+
+  it.each([2, 4])('keeps a verified fix when partial review %i shares its timestamp', (id) => {
+    const partial = { ...overview(id, { ...original, partial: true }), updated_at: verified.updated_at }
+    expect(resolvePullRequestReview({ ...input, comments: [partial, verified] })).toMatchObject({
+      previousBlocker: { problems: expect.arrayContaining([fixed, other]) },
+    })
+  })
+
+  it('keeps a reopened blocker when a later partial retry carries an old fix', () => {
+    const retry = overview(4, { result: 'blocked', partial: true, problems: [fixed, other] })
+    expect(resolvePullRequestReview({ ...input, comments: [overview(3, original), retry] })).toMatchObject({
+      previousBlocker: { problems: expect.arrayContaining([open, other]) },
+    })
+  })
+
+  it('keeps a completed fix and a distinct blocker from a simultaneous partial review', () => {
+    const complete = overview(3, { result: 'ready', problems: [fixed] })
+    const partial = { ...overview(4, { result: 'blocked', partial: true, problems: [open, other] }), updated_at: complete.updated_at }
+    expect(resolvePullRequestReview({ ...input, comments: [partial, complete] })).toMatchObject({
+      previousBlocker: { problems: expect.arrayContaining([fixed, other]) },
+    })
+  })
+
+  it('retains a new finding from a partial review even when a later retry repeats a fix', () => {
+    const partial = overview(4, { ...original, partial: true })
+    const retry = overview(5, { result: 'blocked', partial: true, problems: [fixed, other] })
+    expect(resolvePullRequestReview({ ...input, comments: [verified, partial, retry] })).toMatchObject({
+      previousBlocker: { problems: expect.arrayContaining([open, other]) },
+    })
+  })
+})
+
+it('keeps a blocker across overlapping retries', () => {
+  expect(resolvePullRequestReview({ ...input, comments: [ready, retryWith('blocked', 5), retryWith('ready', 6)] })).toMatchObject({
+    status: 'reviewing',
+    previousBlocker: { commentId: 5, verdict: 'blocked' },
+  })
+})
+
+it('keeps a blocker when the next attempt fails', () => {
+  expect(resolvePullRequestReview({ ...input, comments: [blocked, comment('incomplete', 5, false)] })).toMatchObject({
+    status: 'incomplete',
+    previousBlocker: { commentId: 3, verdict: 'blocked' },
+  })
+})
+
+it('preserves an earlier blocker when another comment only covers part of the change', () => {
+  const partial = comment('delicate', 5, false, true)
+  expect(resolvePullRequestReview({ ...input, comments: [partial, blocked] })).toMatchObject({
+    status: 'incomplete',
+    previousBlocker: { commentId: 3, verdict: 'blocked' },
+  })
+})
+
+it('withholds readiness for conflicting verdicts', () => {
+  expect(resolvePullRequestReview({ ...input, comments: [ready, blocked] })).toMatchObject({ status: 'unverified' })
+})
+
+it('requires the configured publisher even when a different app copies the marker', () => {
+  expect(resolvePullRequestReview({ ...input, comments: [{ ...ready, performed_via_github_app: { id: 321 } }] })).toMatchObject({ status: 'missing' })
+})
+
+it('does not infer readiness from a headline without a stored result', () => {
+  const body = ready.body.replace(/<!-- pulld:result:.*$/, '🟢 **Ready**')
+  expect(resolvePullRequestReview({ ...input, comments: [{ ...ready, body }] })).toMatchObject({ status: 'incomplete' })
+})
+
+it('prefers stored evidence over a matching headline-only duplicate', () => {
+  const words = { ...comment('ready', 5), body: ready.body.replace(/<!-- pulld:result:.*$/, '🟢 **Ready**') }
+  expect(resolvePullRequestReview({ ...input, comments: [words, ready] })).toMatchObject({
+    status: 'completed',
+    verdict: 'ready',
+    commentId: ready.id,
+  })
+})
+
+it('requires all comment pages', () => {
+  expect(resolvePullRequestReview({ ...input, complete: false, comments: [ready] })).toMatchObject({ status: 'unverified' })
+})
+
+it.each([{ baseRef: 'other' }, { baseSha: 'c'.repeat(40) }, { headSha: 'd'.repeat(40) }])('rejects a different revision %j', (change) => {
+  expect(resolvePullRequestReview({ ...input, ...change, comments: [ready] })).toMatchObject({ status: 'stale' })
+})
+
+it.each(['ready', 'review', 'delicate', 'dismiss'])('retains the %s verdict for the exact revision', (verdict) => {
+  expect(resolvePullRequestReview({ ...input, comments: [comment(verdict, 2)] })).toMatchObject({ status: 'completed', verdict })
+})

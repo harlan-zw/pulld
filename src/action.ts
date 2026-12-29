@@ -115,7 +115,7 @@ import { resolveBuiltinAutomation } from './automations/index.ts'
 import { closedBlockers } from './core/closing.ts'
 import { allowsAutoMerge, endReview } from './core/ending.ts'
 import { replyQuestion } from './core/reply.ts'
-import { blocksMerge, isFinished } from './core/result.ts'
+import { blocksMerge, hasFailedPartial, isFinished } from './core/result.ts'
 import { asksWithoutProblem, CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, hasOpenBlocker, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
@@ -221,7 +221,6 @@ import {
   hasRepairLineage,
   normalizeBranchRefName,
   problemId,
-  readFinishedReview,
   readReviewResult,
   renderWorkingStatusComment,
   UNCHECKED_PROBLEM_LABEL,
@@ -3122,8 +3121,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       openBlocker: hasEarlierBlocker(),
       autoMerge: 'nobody',
       atLimit: {
-        // A run that stopped halfway keeps the earlier result inside its own.
-        isPartial: [shown, shown?.previous].some(review => review?.failedCommit === options.headSha),
+        isPartial: hasFailedPartial(shown, options.headSha),
         isHistoryUnread: priorOverviewLookupFailed,
         isPolicyUnread: basePolicyUnverifiedReason !== undefined,
         requiresReview: repoConfig.classifierMode === 'enforce',
@@ -3229,11 +3227,15 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   /** Set when this review reads only what is new since the last one. */
   let newLines: { last: CoveredReview, change: ChangeSince } | undefined
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
-    const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper)
+    const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper, {
+      headSha: options.headSha,
+      baseRef: effectivePolicyBaseBranch,
+      baseSha: verifiedPrBaseSha ?? verifiedPolicyBaseSha,
+    })
     let existingOverview: { id: number, body: string } | null = null
     if (inspectedRes._tag === 'Ok') {
-      existingOverview = inspectedRes.value.overview
-      if (inspectedRes.value.truncated)
+      existingOverview = inspectedRes.value.history ?? null
+      if (inspectedRes.value.truncated || inspectedRes.value.conflict)
         priorOverviewLookupFailed = true
     }
     else {
@@ -3265,7 +3267,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
 
-    previousReview = existingOverview ? readFinishedReview(existingOverview.body) : undefined
+    previousReview = inspectedRes._tag === 'Ok' ? inspectedRes.value.previous : undefined
     if (existingOverview || (priorFindingsRes._tag === 'Ok' && priorFindingsRes.value.length > 0)) {
       const recalled = recallProblems({ review: previousReview, threads: threads ?? await readThreads(effectivePrNumber), trustOptions })
       earlierProblems = recalled.problems

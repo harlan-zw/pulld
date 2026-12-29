@@ -587,7 +587,7 @@ function reviewedCommitMarkers(input: CanonicalReviewInput | LegacyReviewInput):
 
 // Only accept the pair in the overview header, never text inside a finding.
 export function extractReviewedBaseSha(body: string): string | undefined {
-  return /^<!-- pulld:overview:pr-\d+ -->\r?\n<!-- pulld:reviewed-sha:[a-f\d]{40} -->\r?\n<!-- pulld:reviewed-base-sha:([a-f\d]{40}) -->/i.exec(body.trimStart())?.[1]
+  return /^<!-- pulld:(?:overview|cli-review):pr-\d+ -->\r?\n<!-- pulld:reviewed-sha:[a-f\d]{40} -->\r?\n<!-- pulld:reviewed-base-sha:([a-f\d]{40}) -->/i.exec(body.trimStart())?.[1]
 }
 
 export function normalizeBranchRefName(baseRef: string): string {
@@ -934,7 +934,12 @@ export function readFinishedReview(overviewBody: string): ReviewResult | undefin
   // A partial review counts again what is lost, and it can find a problem in its thread.
   const { lostBlockers: before = 0, ...finished } = previous
   const lostBlockers = review.lostBlockers ?? before
-  return { ...finished, problems: [...review.problems, ...previous.problems.filter(problem => !known.has(problem.id))], ...(lostBlockers > 0 ? { lostBlockers } : {}) }
+  return {
+    ...finished,
+    problems: [...review.problems, ...previous.problems.filter(problem => !known.has(problem.id))],
+    ...(review.failedCommit ? { failedCommit: review.failedCommit } : {}),
+    ...(lostBlockers > 0 ? { lostBlockers } : {}),
+  }
 }
 
 /** Extracts all finding fingerprints embedded in a comment body. */

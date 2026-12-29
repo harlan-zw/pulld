@@ -1,3 +1,4 @@
+import type { ReviewResult } from '../core/result.ts'
 import type { GitHubAppAuth } from '../github-auth.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { Result, TaskFailure } from '../types.ts'
@@ -5,9 +6,11 @@ import type { TrustedStateAuthorOptions } from './types.ts'
 import { stopOwnAutoMerge } from '../action/plan-limit.ts'
 import { describeFollowedCheck, openProblemMark } from '../action/show-ending.ts'
 import { endReview } from '../core/ending.ts'
+import { isFinished } from '../core/result.ts'
 import { hasOpenBlocker } from '../core/settle.ts'
 import { githubObject } from '../github-auth.ts'
-import { readFinishedReview } from '../review-format.ts'
+import { reviewComments, selectOverview } from '../review-decision.ts'
+import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, readFinishedReview, readReviewResult } from '../review-format.ts'
 import { err, ok } from '../types.ts'
 import { readClosed, readEarlierComment, readReviewThreads, recallProblems } from './earlier.ts'
 
@@ -45,16 +48,53 @@ export async function followOpenProblems({ github, graphql, appAuth, repoPath, o
     return ok(undefined)
 
   const [comment, threads] = await Promise.all([readEarlierComment(github, repoPath, prNumber, trustOptions), readReviewThreads(graphql, { owner, name, number: prNumber })])
-  if (!comment || !threads)
+  // A trusted thread can prove a blocker reopened. Clearing one requires the whole history.
+  if (!threads || (!comment && !isOpenedAgain))
     return err({ _tag: 'Transient', message: 'GitHub did not show the last review, so the review check stays as it is.' })
-  const review = readFinishedReview(comment.body ?? '')
+  const comments = comment?.own ?? []
+  const entries = reviewComments(comments, prNumber, trustOptions)
+  const base = githubObject(githubObject(pull.value.data)?.base)
+  // Only completed reviews can be set aside. A retry may retain the last reviewed SHA.
+  const older: ReviewResult[] = []
+  const active = isOpenedAgain
+    ? entries
+    : entries.filter(({ body }) => {
+        const result = readReviewResult(body)
+        const head = extractReviewedSha(body)
+        if (!result || !isFinished(result) || result.partial || !head)
+          return true
+        const ref = extractReviewedBaseRef(body)
+        const sha = extractReviewedBaseSha(body)
+        if (head === headSha && (!ref || ref === base?.ref) && (!sha || sha === base?.sha))
+          return true
+        older.push(result)
+        return false
+      })
+  const { selected, current } = selectOverview(active, { headSha, baseRef: String(base?.ref ?? '') })
+  const body = selected?.body ?? ''
+  const attempt = readReviewResult(body)
+  const skipped = entries.length === 1 && attempt?.result === 'skipped' && attempt.skippedCommit === headSha
+  if (!isOpenedAgain && (active.length !== 1 || (!current && !skipped) || !base?.ref))
+    return ok(undefined)
+  const review = readFinishedReview(body)
   // Only our comment knows each problem. Without it, a problem without a thread can still be open.
   if (!review && !isOpenedAgain)
     return ok(undefined)
   // A check that is red with nothing closed is red for a reason that we do not see here.
-  const dismissed = new Set(readClosed({ threads, comments: comment.own, trustOptions }).map(({ id }) => id))
+  const dismissed = new Set(readClosed({ threads, comments, trustOptions }).map(({ id }) => id))
   if (dismissed.size === 0 && !isOpenedAgain)
     return ok(undefined)
+  // A stale overview may be the only record of a blocker. Require a dismissal
+  // or a verified fix in the current review before releasing the check.
+  if (!isOpenedAgain && older.length) {
+    const closed = new Set(dismissed)
+    for (const problem of review?.problems ?? []) {
+      if (problem.state === 'fixed' && problem.commit === headSha)
+        closed.add(problem.id)
+    }
+    if (older.some(prior => hasOpenBlocker({ review: prior, problems: prior.problems, lostBlockers: prior.lostBlockers ?? 0, dismissed: closed })))
+      return ok(undefined)
+  }
   const openBlocker = hasOpenBlocker({ review, ...recallProblems({ review, threads, trustOptions }), dismissed })
   if (openBlocker !== isOpenedAgain)
     return ok(undefined)

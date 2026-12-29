@@ -50,6 +50,7 @@ export interface Scenario {
   earlier?: { commit: string, blocks: boolean }
   /** Changes the earlier comment before the new review starts. */
   edit?: (comment: string) => string
+  otherOverview?: string
   policy?: string
   autoMergeBy?: { login: string, type: string }
   botName?: string
@@ -126,7 +127,7 @@ function readSnapshot(archive: Uint8Array): SentFiles {
 }
 
 /** Runs one review on a fake GitHub and returns what a person would see. */
-export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b', fork, trustTier, withoutApp, service, unlistedFiles, unreadableSettings, refusesReview, history, dismissed }: Scenario) {
+export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b', fork, trustTier, withoutApp, service, unlistedFiles, unreadableSettings, refusesReview, history, dismissed, otherOverview }: Scenario) {
   const { headSha, baseSha, baseBranch } = history ?? { headSha: HEAD, baseSha: BASE, baseBranch: 'main' }
   const hasCi = largeDiff !== undefined || checks !== undefined || history !== undefined
   const sent: SentFiles[] = []
@@ -279,8 +280,13 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
         seen.newComments++
       if (path === '/issues/7/comments' && method === 'GET' && commentsFail)
         return Response.json({}, { status: 403 })
-      if (path === '/issues/7/comments' && method === 'GET')
-        return Response.json([...(seen.comment ? [{ id: 91, body: seen.comment, ...author }] : []), ...(dismissed ? [{ id: 92, body: formatDismissedMarker(dismissed), ...author }] : [])])
+      if (path === '/issues/7/comments' && method === 'GET') {
+        return Response.json([
+          ...(otherOverview ? [{ id: 90, body: otherOverview, ...author }] : []),
+          ...(seen.comment ? [{ id: 91, body: seen.comment, ...author }] : []),
+          ...(dismissed ? [{ id: 92, body: formatDismissedMarker(dismissed), ...author }] : []),
+        ])
+      }
       if (path === '/issues/7/comments' || path === '/issues/comments/91')
         return Response.json({ id: 91, body: seen.comment, ...author }, { status: method === 'POST' ? 201 : 200 })
       if (path === '/issues/7/labels' && method === 'POST')

@@ -39,6 +39,7 @@ import {
   parseRepoPulldConfigYaml,
   renderFleetNeedsYouDigest,
 } from './repo-policy.ts'
+import { selectOverview } from './review-decision.ts'
 import { formatOverviewMarker, readReviewResult, reviewRetryForRevision } from './review-format.ts'
 import { err, ok } from './types.ts'
 
@@ -515,7 +516,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
         continue
       }
       const overviewMarker = formatOverviewMarker(prNumber)
-      let latestOverviewBody: string | undefined
+      const reviews = []
       let invalidComment = false
       for (const item of commentsRes.value.items) {
         const comment = githubObject(item)
@@ -524,7 +525,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
           break
         }
         if (comment.body.trimStart().startsWith(overviewMarker) && isTrustedBotAuthor(comment, trustOptions))
-          latestOverviewBody = comment.body
+          reviews.push({ body: comment.body, id: comment.id, updated_at: comment.updated_at })
       }
       if (invalidComment) {
         warnings.push(`\`${ref}\`: invalid review comment data`)
@@ -541,6 +542,12 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       const headObj = githubObject(pr.head)
       const headSha = typeof headObj?.sha === 'string' ? headObj.sha : ''
       const baseSha = typeof baseObj?.sha === 'string' ? baseObj.sha : ''
+      const { selected, conflict } = selectOverview(reviews, { headSha, baseSha, baseRef: base })
+      if (conflict) {
+        followUp('Reviews disagree about this revision. Check the findings.')
+        continue
+      }
+      const latestOverviewBody = selected?.body
       const retry = latestOverviewBody && pr.draft === false
         ? reviewRetryForRevision(latestOverviewBody, { headSha, baseSha, baseRef: base })
         : undefined

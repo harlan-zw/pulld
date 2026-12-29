@@ -4,8 +4,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { renderCanonicalReviewComment } from '../src/review-format.ts'
 import { TWO_PASSES } from './fixtures/pull-request.ts'
-import { finding, JOB_TOKEN, ROUTES, SECOND, threadGitHub } from './fixtures/thread-github.ts'
+import { finding, FIRST, JOB_TOKEN, ROUTES, SECOND, threadGitHub } from './fixtures/thread-github.ts'
 
 const fees = finding('Fees are wrong')
 const loop = finding('Loop never stops', { path: 'src/b.ts' })
@@ -40,6 +41,38 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
     expect(shown(github)).toMatchObject({ color: 'red', title: 'Fix 1 problem before you merge.' })
     if (route === 'GitHub Actions')
       expect(github.state.jobFails).toBe(true)
+  })
+
+  it.each([
+    ['a different head', 'd'.repeat(40), 'b'.repeat(40), [], 'grey'],
+    ['a different base', FIRST, 'e'.repeat(40), [], 'grey'],
+    ['an earlier blocker without a thread', 'd'.repeat(40), 'b'.repeat(40), [loop], 'red'],
+    ['a blocker on the old base', FIRST, 'e'.repeat(40), [loop], 'red'],
+    ['a second copy of the dismissed problem', 'd'.repeat(40), 'b'.repeat(40), [fees], 'grey'],
+  ] as const)('checks for unresolved findings after dismissal with %s', async (_, head, base, findings, color) => {
+    const { github, thread } = await start()
+    github.note(renderCanonicalReviewComment({
+      repository: 'acme/app',
+      prNumber: 7,
+      headSha: head,
+      baseRef: 'main',
+      reviewedBaseSha: base,
+      findings: [...findings],
+    }))
+    await github.reply(thread, 'On purpose.', { decision: 'on purpose' })
+    expect(shown(github).color).toBe(color)
+  })
+
+  it.each(['stale', 'conflicting'])('keeps the check red when a second overview is %s and a problem remains', async (kind) => {
+    const github = threadGitHub(route)
+    github.state.changed = ['src/a.ts', 'src/b.ts', 'test/a.test.ts']
+    github.state.outsideDiff = ['src/b.ts']
+    const { threads: [thread] } = await github.review({ findings: [fees, loop] })
+    expect(github.state.comments).toHaveLength(1)
+    const ready = (await start({ findings: [] })).github.overview()
+    github.note(kind === 'stale' ? ready.replace(github.state.head, 'd'.repeat(40)) : ready)
+    await github.reply(thread!, 'On purpose.', { decision: 'on purpose' })
+    expect(shown(github).color).toBe('red')
   })
 
   describe.each(closings)('when a person %s', (_, close) => {
@@ -103,6 +136,17 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
     expect(shown(github).color).not.toBe('red')
     await github.reply(thread, 'I was wrong.', { decision: 'open again' })
     expect(shown(github).color).toBe('red')
+  })
+
+  it('stops auto-merge for a reopened blocker even when the issue comments are truncated', async () => {
+    const { github, thread } = await start()
+    await github.reply(thread, 'On purpose.', { decision: 'on purpose' })
+    github.state.autoMerge = true
+    github.state.before = call => call === 'GET /issues/7/comments'
+      ? Response.json([], { headers: { link: '<https://api.github.com/repos/acme/app/issues/7/comments?page=2>; rel="next"' } })
+      : undefined
+    await github.reply(thread, 'I was wrong.', { decision: 'open again' })
+    expect({ color: shown(github).color, autoMerge: github.state.autoMerge }).toEqual({ color: 'red', autoMerge: false })
   })
 
   it('stays red for a person who cannot push', async () => {

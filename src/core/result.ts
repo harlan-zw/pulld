@@ -1,4 +1,5 @@
 import type { ReviewFindingSeverity, SafeOutputProposal } from '../protocol.ts'
+import type { ReviewVerdict } from '../review-format.ts'
 import type { FollowedProblem } from './follow.ts'
 import { Buffer } from 'node:buffer'
 import { isBlockingFinding } from '../presets/scoring.ts'
@@ -51,6 +52,8 @@ export interface ReviewResult {
   omitted?: number
   /** How many of those must be fixed before a merge. Until somebody checks them, no later review is ready. */
   lostBlockers?: number
+  /** A separate review requested changes without naming a problem that a person can close. */
+  requestWithoutFinding?: true
   /** The last finished review, while a later run writes the comment or a partial review did not clear its blocker. */
   previous?: ReviewResult
 }
@@ -109,12 +112,23 @@ const RISKS: ReadonlySet<unknown> = new Set(['Contained', 'Reviewable', 'Sensiti
 /** Room for the marker beside the visible text, in encoded characters. */
 export const MAX_MARKER_CHARS = 16_000
 
-export function isFinished(review: ReviewResult): boolean {
+export function isFinished(review: ReviewResult): review is ReviewResult & { result: ReviewVerdict } {
   return FINISHED.has(review.result)
 }
 
 export function blocksMerge(review: ReviewResult | undefined): boolean {
   return review?.result === 'blocked' || review?.result === 'dismiss'
+}
+
+/** A retry keeps the failed check in the previous result until a review replaces it. */
+export function hasFailedPartial(review: ReviewResult | undefined, headSha: string | undefined): boolean {
+  return Boolean(headSha) && (review?.failedCommit === headSha || review?.previous?.failedCommit === headSha)
+}
+
+/** Check each review before combining its findings with another review's. */
+export function hasRequestWithoutFinding(review: ReviewResult): boolean {
+  return review.result === 'blocked' && (review.requestWithoutFinding === true
+    || (!review.lostBlockers && !review.problems.some(problem => problem.state !== 'fixed' && isBlockingFinding(problem))))
 }
 
 // Plain base64 has no hyphen. A double hyphen can end an HTML comment.
@@ -210,6 +224,7 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
   const previous = isRecord(value.previous) ? parseResult({ ...value.previous, previous: undefined }) : undefined
   return {
     result: value.result as ReviewResultName,
+    ...(value.requestWithoutFinding === true ? { requestWithoutFinding: true } : {}),
     ...(value.partial === true ? { partial: true } : {}),
     ...(/^[a-f\d]{40}$/i.test(String(value.failedCommit)) ? { failedCommit: String(value.failedCommit) } : {}),
     ...(/^[a-f\d]{40}$/i.test(String(value.skippedCommit)) ? { skippedCommit: String(value.skippedCommit) } : {}),

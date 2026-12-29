@@ -3,6 +3,7 @@ import type { GitHubRestHelper } from '../github.ts'
 import type { EaseTier, PullRequestFile } from '../presets/merge-risk.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
+import type { ReviewTarget } from '../review-decision.ts'
 import type { MergedFiles, ReviewDiff } from '../review-diff.ts'
 import type { JsonObject, Result, TaskFailure } from '../types.ts'
 import type { GovernanceCiStatus, HeadCheckRunInput, HeadCiAssessment, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './router.ts'
@@ -31,12 +32,11 @@ import {
   isTrustedStateAuthor,
   MAX_STATE_ISSUE_PAGES,
 } from '../publisher.ts'
-import { isReviewAuthor } from '../publisher/types.ts'
+import { reviewComments, selectOverview } from '../review-decision.ts'
 import { isGeneratedPath, readingOrder, readReviewDiff, splitDiffFiles } from '../review-diff.ts'
 import {
   extractFindingFingerprints,
   extractStatusHeadline,
-  formatOverviewMarker,
   formatTriageMarker,
   isFixedThread,
 } from '../review-format.ts'
@@ -532,9 +532,8 @@ export async function inspectBotPrComments(
   prNumber: number,
   trustOptions: TrustedStateAuthorOptions,
   github: GitHubRestHelper,
-): Promise<Result<{ overview: { id: number, body: string } | null, own: Record<string, unknown>[], truncated: boolean }, TaskFailure>> {
-  const overviewMarker = formatOverviewMarker(prNumber)
-  let overview: { id: number, body: string } | null = null
+  revision: ReviewTarget = {},
+) {
   const own: Record<string, unknown>[] = []
   const listedRes = await github.paginate(
     'comment',
@@ -547,16 +546,20 @@ export async function inspectBotPrComments(
           if (!item || !githubId(item.id) || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
             continue
           own.push(item)
-          if (overview === null && isReviewAuthor(item, trustOptions) && item.body.trimStart().startsWith(overviewMarker))
-            overview = { id: item.id, body: item.body }
         }
       },
     },
   )
   if (listedRes._tag === 'Err')
     return listedRes
+  const { selected, conflict, failedPartial, blocker, history, previous } = selectOverview(reviewComments(own, prNumber, trustOptions), revision)
   return ok({
-    overview,
+    overview: selected ?? null,
+    blocker,
+    history,
+    previous,
+    conflict,
+    failedPartial,
     own,
     truncated: listedRes.value.truncated,
   })

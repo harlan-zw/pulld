@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { renderReview } from '../src/core/render.ts'
 import { stopWaiting } from '../src/core/update-checks.ts'
-import { canonicalReview, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { canonicalReview, readFinishedReview, renderCanonicalReviewComment, renderWorkingStatusComment } from '../src/review-format.ts'
 import { rewordVisibleText } from './fixtures/reworded.ts'
 
 const repository = 'owner/repo'
@@ -83,6 +83,42 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
         return Response.json(scenario === 'ambiguous' ? [pr, { ...pr, number: 48 }] : [pr])
       if (path === '/pulls/47')
         return Response.json({ ...pr, draft: scenario === 'draft', state: scenario === 'closed' ? 'closed' : 'open', labels: [...labels].map(name => ({ name })) })
+      if (path === '/issues/47/comments' && scenario.startsWith('partial blocker')) {
+        const partial = renderCanonicalReviewComment({
+          repository,
+          prNumber: pr.number,
+          headSha,
+          baseRef: base.ref,
+          reviewedBaseSha: base.sha,
+          findings: [],
+          changesRequested: !scenario.includes('retained'),
+          partial: {
+            reason: 'The review stopped early.',
+            failedCommit: scenario.endsWith('old head') ? mergeSha : headSha,
+            ...(scenario.includes('retained') ? { previousReview: { result: 'blocked', problems: [] } } : {}),
+          },
+        })
+        const body = scenario.includes('retry')
+          ? renderWorkingStatusComment({ prNumber: pr.number, headSha, lastReviewedSha: headSha, previousReview: readFinishedReview(partial)! })
+          : partial
+        return Response.json([comment, { ...comment, id: 92, body }])
+      }
+      if (path === '/issues/47/comments' && scenario.startsWith('reviews disagree')) {
+        if (scenario.endsWith('then agree') && reads.includes('/pulls/47/files'))
+          return Response.json([comment])
+        if (scenario.endsWith('during repair'))
+          labels.add('pulld:working')
+        const body = renderCanonicalReviewComment({
+          repository,
+          prNumber: pr.number,
+          headSha,
+          baseRef: base.ref,
+          reviewedBaseSha: base.sha,
+          findings: [],
+          changesRequested: true,
+        })
+        return Response.json([comment, { ...comment, id: 92, body }])
+      }
       if (path === '/issues/47/comments')
         return Response.json([comment])
       if (path === '/issues/comments/91')
@@ -129,6 +165,22 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
 }
 
 describe('review label refresh after CI', () => {
+  it.each(['reviews disagree', 'partial blocker', 'partial blocker during retry', 'partial blocker retained during retry'])('withdraws Ready for the current revision with %s', async (scenario) => {
+    const { labels } = await refresh(scenario, 'pulld:ready')
+    expect(labels).toEqual(new Set(['bug', 'pulld:review', 'pulld:needs-review']))
+  })
+
+  it.each([
+    ['reviews disagree then agree', 'pulld:ready'],
+    ['reviews disagree during repair', 'pulld:ready'],
+    ['reviews disagree', 'pulld:blocked'],
+    ['partial blocker on an old head', 'pulld:ready'],
+    ['partial blocker during retry on an old head', 'pulld:ready'],
+    ['partial blocker retained during retry on an old head', 'pulld:ready'],
+  ] as const)('keeps the current labels when %s with %s', async (scenario, initial) => {
+    expect((await refresh(scenario, initial)).writes).toEqual([])
+  })
+
   it.each(['waits', 'waits, and a run ended after the wait'])('finishes the comment too, once: %s', async (scenario) => {
     const { response, writes, body, labels } = await refresh(scenario)
     expect(response).toMatchObject({ _tag: 'Ok', value: { shouldFail: false } })

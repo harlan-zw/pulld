@@ -87,11 +87,27 @@ export async function refreshReviewLabel(
     || typeof base.sha !== 'string' || !/^[a-f\d]{40}$/i.test(base.sha)) {
     return skip(`PR #${prNumber} has no settled label for this CI run.`)
   }
-  const comments = await inspectBotPrComments(repoPath, prNumber, trust, github)
-  const overview = comments._tag === 'Ok' && !comments.value.truncated && comments.value.overview
-  if (!overview || extractReviewedSha(overview.body) !== headSha
+  const revision = { headSha, baseRef: base.ref, baseSha: base.sha }
+  const readReviews = async () => {
+    const comments = await inspectBotPrComments(repoPath, prNumber, trust, github, revision)
+    if (comments._tag === 'Err' || comments.value.truncated)
+      return
+    const { overview, conflict, failedPartial } = comments.value
+    return { overview, withdrawReady: conflict || failedPartial }
+  }
+  const reviews = await readReviews()
+  const overview = reviews?.overview
+  const unverified = () => skip(`No verified review matches the current head and base of PR #${prNumber}.`)
+  if (!overview)
+    return unverified()
+  // A failure can concern this revision even if a retry now heads the comment list.
+  if (reviews.withdrawReady) {
+    if (previous !== 'pulld:ready')
+      return unverified()
+  }
+  else if (extractReviewedSha(overview.body) !== headSha
     || extractReviewedBaseRef(overview.body) !== base.ref || extractReviewedBaseSha(overview.body) !== base.sha) {
-    return skip(`No verified review matches the current head and base of PR #${prNumber}.`)
+    return unverified()
   }
   // Respect the same auto-merge label exclusion as the review, including nested policies.
   const files = await fetchPullRequestFiles(repoPath, prNumber, github)
@@ -102,7 +118,7 @@ export async function refreshReviewLabel(
   if (policy._tag === 'Err')
     return skip('Could not verify the base review policy.')
   const mergeSha = typeof pr.merge_commit_sha === 'string' ? pr.merge_commit_sha : undefined
-  const failure = await createReviewLabels({
+  const labels = createReviewLabels({
     github,
     repoPath,
     repository,
@@ -117,7 +133,13 @@ export async function refreshReviewLabel(
     autoMergeLabel: policy.value.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL,
     optionalChecks: policy.value.optionalChecks,
     refresh: { previous, mergeSha, body: overview.body },
-  }).settle(overview.id)
+  })
+  // Reading the base policy takes time. Confirm the evidence before withdrawing Ready.
+  if (reviews.withdrawReady && !(await readReviews())?.withdrawReady)
+    return unverified()
+  const failure = reviews.withdrawReady
+    ? await labels.set('pulld:needs-review')
+    : await labels.settle(overview.id)
   if (failure)
     return err(failure)
   return ok({

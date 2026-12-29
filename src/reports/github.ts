@@ -36,8 +36,8 @@ const UNREADABLE: TaskFailure = { _tag: 'Transient', message: 'GitHub sent an an
 const NAME_REPOSITORY = 'Go to a project from GitHub and run npx pulldemon ui there. Or name one: npx pulldemon ui --repo owner/name'
 
 // GitHub sends about 20 KB for each pull request. `gh` keeps only the fields that we read.
-const PULL_FIELDS = '{number, title, body, state, draft, merged_at, created_at, updated_at, merge_commit_sha, head: .head.sha, repository: .base.repo.full_name}'
-const COMMENT_FIELDS = '{body, html_url, issue_url, author_association, updated_at, user: (.user | if . then {login, type} else null end), performed_via_github_app: (.performed_via_github_app | if . then {slug, owner: {login: .owner.login}} else null end)}'
+const PULL_FIELDS = '{number, title, body, state, draft, merged_at, created_at, updated_at, merge_commit_sha, head: .head.sha, baseRef: .base.ref, baseSha: .base.sha, repository: .base.repo.full_name}'
+const COMMENT_FIELDS = '{id, body, html_url, issue_url, author_association, updated_at, user: (.user | if . then {login, type} else null end), performed_via_github_app: (.performed_via_github_app | if . then {slug, owner: {login: .owner.login}} else null end)}'
 const PULLS_FILTER = `{count: length, items: [.[] | ${PULL_FIELDS}]}`
 const COMMENTS_FILTER = `{count: length, items: [.[] | select((.body // "") | contains("<!-- pulld:")) | ${COMMENT_FIELDS}]}`
 
@@ -73,6 +73,7 @@ function readPull(raw: Record<string, unknown>): Omit<PullRequestFacts, 'comment
     state: typeof mergedAt === 'string' ? 'merged' : state === 'open' ? 'open' : 'closed',
     draft: draft === true,
     headSha: head.toLowerCase(),
+    ...(typeof raw.baseRef === 'string' && typeof raw.baseSha === 'string' ? { baseRef: raw.baseRef, baseSha: raw.baseSha } : {}),
     mergeCommitSha: typeof merge === 'string' ? merge.toLowerCase() : '',
     createdAt,
     updatedAt,

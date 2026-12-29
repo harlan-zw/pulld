@@ -269,6 +269,8 @@ export {
   mergeNestedRepoPulldConfig,
 } from './repo-policy.ts'
 export type { LoadRepoPulldConfigOptions, NestedPolicyMode, PolicyFileReader, RepoPulldConfig } from './repo-policy.ts'
+export { resolvePullRequestReview } from './review-decision.ts'
+export type { PullRequestReview, PullRequestReviewInput, ReviewRevision } from './review-decision.ts'
 export { createBuiltinReadTools, createPulldToolRegistry, definePulldTool } from './tools.ts'
 export type {
   AnyPulldTool,

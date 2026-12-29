@@ -118,6 +118,23 @@ describe('which comments count', () => {
     expect(buildRepositoryReport(facts(pulls), { ...TRUST, botName: 'review-app[bot]' })).toMatchObject({ pulls: [{ number: 7 }], otherApps: [] })
   })
 
+  it('withholds a clear report when only the base commit changed', () => {
+    const ready = reviewBody({ result: 'ready', problems: [] }, { text: words('clean') })
+      .replace(formatReviewedShaMarker(HEAD), `${formatReviewedShaMarker(HEAD)}\n<!-- pulld:reviewed-base-sha:${OLDER} -->\n<!-- pulld:reviewed-base:main -->`)
+    const built = report({ baseSha: 'a'.repeat(40), baseRef: 'main', comments: [comment({ body: ready })] })
+    expect(built).toMatchObject({ covers: 'none', tone: 'look', answer: expect.stringContaining('base') })
+  })
+
+  it('shows a trusted CLI blocker that disagrees with the App on the same base', () => {
+    const withBase = (body: string) => body.replace(formatReviewedShaMarker(HEAD), `${formatReviewedShaMarker(HEAD)}\n<!-- pulld:reviewed-base-sha:${OLDER} -->\n<!-- pulld:reviewed-base:main -->`)
+    const ready = withBase(reviewBody({ result: 'ready', problems: [] }, { text: words('clean') }))
+    const cli = withBase(reviewBody()).replace(formatOverviewMarker(7), '<!-- pulld:cli-review:pr-7 -->')
+    const comments = [comment({ body: ready }), comment({ body: cli, login: 'ana', type: 'User', association: 'OWNER', updatedAt: NOW })]
+    const built = report({ baseSha: OLDER, baseRef: 'main', comments })
+    expect(built.tone).toBe('problems')
+    expect(titles(built, 'open')).toEqual(['Problem a'])
+  })
+
   it('reads the comment of a person who can push, as pulldemon review --post writes it', () => {
     const body = reviewBody().replace(formatOverviewMarker(7), '<!-- pulld:cli-review:pr-7 -->')
     expect(report({ comments: [comment({ body, login: 'ana', type: 'User', association: 'OWNER' })] }).answer).toBe('Fix 1 problem before you merge.')
@@ -192,6 +209,26 @@ describe('the report of one pull request', () => {
     const old = comment({ body: reviewBody({}, { sha: OLDER }), updatedAt: '2026-12-25T10:00:00Z' })
     const current = comment({ body: reviewBody({ result: 'ready', problems: [] }, { text: words('clean') }), updatedAt: '2026-12-24T09:00:00Z' })
     expect(report({ comments: [old, current] }).answer).toBe('No problems found.')
+  })
+
+  it('keeps verified fixes in a report while another comment shows a retry', () => {
+    const completed = reviewBody({ result: 'ready', problems: [problem('a', { state: 'fixed', commit: HEAD, proofLine: 40 })] }, { text: words('clean') })
+    const retry = reviewBody({ result: 'reviewing', problems: [] }, { text: words('reviewing') })
+    const built = report({ comments: [comment({ body: completed }), comment({ body: retry, updatedAt: NOW })] })
+    expect(titles(built, 'fixed')).toEqual(['Problem a'])
+  })
+
+  it('shows both blockers during a retry that remembers another problem', () => {
+    const retry = reviewBody({ result: 'reviewing', problems: [], previous: { result: 'blocked', problems: [problem('b')] } }, { text: words('reviewing') })
+    const built = report({ comments: [comment({ body: reviewBody() }), comment({ body: retry, updatedAt: NOW })] })
+    expect(titles(built, 'open').sort()).toEqual(['Problem a', 'Problem b'])
+  })
+
+  it('shows the open finding when a later partial attempt writes a separate comment', () => {
+    const partial = comment({ body: reviewBody({ result: 'delicate', partial: true, problems: [] }, { sha: undefined, text: words('partial') }), updatedAt: NOW })
+    const built = report({ comments: [partial, comment({ body: reviewBody() })] })
+    expect(titles(built, 'open')).toEqual(['Problem a'])
+    expect(built.covers).toBe('part')
   })
 
   it('shows what was read, what was left out and the log, as plain text', () => {
