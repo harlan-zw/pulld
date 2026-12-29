@@ -60,6 +60,7 @@ on:
       - src/publisher/review-comment.ts
       - src/publisher/review.ts
       - src/publisher/types.ts
+      - src/reading-method.ts
       - src/repo-policy.ts
       - src/review-answer.ts
       - src/review-context.ts
@@ -128,6 +129,7 @@ on:
       - src/publisher/review-comment.ts
       - src/publisher/review.ts
       - src/publisher/types.ts
+      - src/reading-method.ts
       - src/repo-policy.ts
       - src/review-answer.ts
       - src/review-context.ts

@@ -24,6 +24,7 @@ import {
 import { BUILTIN_REVIEW_POLICIES, BUILTIN_SENSITIVE_PATHS, parseReviewPolicyYaml } from './presets/policy.ts'
 import { rankNeedsYouPullRequests } from './presets/scoring.ts'
 import { VALID_BACKENDS } from './protocol.ts'
+import { REVIEW_ANSWER_RULE } from './reading-method.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -1142,7 +1143,7 @@ function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = fa
   const parts = [
     scopeNote,
     `Active repository policy preset: ${config.policy.name}.`,
-    'Emit a structured post_review proposal with evidence-backed findings (summary, proof, fix, severity, confidence, path, line, scope), plus value (0 to 100), valueSignals (impact, craft, proof), visionFit, and scopeFit.',
+    REVIEW_ANSWER_RULE,
     'Report only concrete, verifiable defects backed by the code. Skip style nits and pre-existing issues outside the diff.',
     'Flag the class of bug once: report one finding per root pattern (citing the primary location and listing sibling locations in proof/fix) instead of repeating the same finding on every line.',
     'Never reopen a finding listed in closedFindings or dismissedFingerprints unless the new diff reintroduces the defect.',

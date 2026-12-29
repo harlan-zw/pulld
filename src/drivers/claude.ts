@@ -9,6 +9,7 @@ import { claudeEnvironment, claudeLoginPath, reviewCacheEnvironment } from '../c
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { withExplicitGitFolders } from '../git-folders.ts'
 import { markPartialReview, UNCONFIRMED } from '../partial-review.ts'
+import { withReadingMethod } from '../reading-method.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { CODE_REVIEW_COMMAND, createPatchReads, createReviewTranscript, describeEarlyEnd, isOnlyUnconfirmed, leftOutSmaller, nameEarlyEnd, readFinishedReview, readMainError, readUnfinishedReview } from './claude-code-review.ts'
@@ -715,7 +716,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       return { kind: 'claude', id: 'claude', ready: false, detail: auth.error.message }
     },
     run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
-      return executeTurn(ctx, ctx.userPrompt)
+      return executeTurn(ctx, withReadingMethod(ctx.userPrompt))
     },
     async review(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
       return ctx.trustTier === 'trusted'

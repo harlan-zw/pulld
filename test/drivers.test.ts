@@ -34,6 +34,7 @@ import {
   parseJobSpec,
   parseSafeOutputProposal,
 } from '../src/protocol.ts'
+import { defaultRepoPulldConfig, resolveZeroTouchDefaults } from '../src/repo-policy.ts'
 import { createReviewBudget } from '../src/review-budget.ts'
 import { createPathGuardHookScript } from '../src/sandbox.ts'
 import { err, ok } from '../src/types.ts'
@@ -823,6 +824,21 @@ describe('claude driver', () => {
     const onModel = vi.fn()
     await createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: '/usr/bin', HOME: '/home/test' } }).run({ ...ctx, onModel })
     expect(onModel.mock.calls).toEqual([['claude-opus-5-6']])
+  })
+
+  it.each([
+    ['our own review', {}, true],
+    ['a repository with its own prompt', { reviewPrompt: 'Check only the licenses.' }, false],
+  ])('asks Claude to find the bugs before the scores in %s', async (_, more, isAsked) => {
+    const { prompt } = resolveZeroTouchDefaults({ eventName: 'pull_request', config: { ...defaultRepoPulldConfig(), ...more } })!
+    const { spawn, calls } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 's', result: VALID_COMMENT_BLOCK })}\n`] }])
+    const { ctx } = makeContext()
+    await createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: '/usr/bin', HOME: '/home/test' } }).run({ ...ctx, userPrompt: prompt })
+    const sent = calls[0]!.stdinText + calls[0]!.args.join(' ')
+    const [bugs, scores] = [sent.indexOf('Find the bugs first'), sent.indexOf('valueSignals')]
+    expect(bugs >= 0).toBe(isAsked)
+    if (isAsked)
+      expect(bugs).toBeLessThan(scores)
   })
 
   it('enforces untrusted tier flags, attaches PreToolUse guard, streams live agent.log, and resumes with --resume', async () => {
