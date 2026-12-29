@@ -1132,6 +1132,14 @@ export function autoMergeEligibilityInstruction(classifierMode?: ClassifierMode)
     : 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.'
 }
 
+/** Without this, a review gives scores after a look at the patch, and later reviews find what it missed. */
+const FIND_FIRST = [
+  'Find the bugs first. Judge the change as a whole only after that.',
+  'Read the whole patch. For each function, query, type or setting that changed, read all of it in the source. Then read the code that calls it and the code that it calls.',
+  'Ask of each one: What does it do with input that is empty, missing, repeated, very large or out of order? What stays behind when a step fails halfway, or when two calls run at once? Which caller still expects the old behavior? Which similar place needs the same change and did not get it? Does a changed text, type or test promise something that the code does not do?',
+  'Note each suspected defect, then try to prove it wrong in the code. Report every one that survives, also when it needs unusual input. A defect that you leave out costs the author another review, or ships.',
+]
+
 function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = false): string {
   const reviewers = config.policy.reviewers.length > 0
     ? config.policy.reviewers.join(', ')
@@ -1142,6 +1150,7 @@ function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = fa
   const parts = [
     scopeNote,
     `Active repository policy preset: ${config.policy.name}.`,
+    ...FIND_FIRST,
     'Emit a structured post_review proposal with evidence-backed findings (summary, proof, fix, severity, confidence, path, line, scope), plus value (0 to 100), valueSignals (impact, craft, proof), visionFit, and scopeFit.',
     'Report only concrete, verifiable defects backed by the code. Skip style nits and pre-existing issues outside the diff.',
     'Flag the class of bug once: report one finding per root pattern (citing the primary location and listing sibling locations in proof/fix) instead of repeating the same finding on every line.',
