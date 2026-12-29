@@ -1,11 +1,11 @@
 import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { TrustedStateAuthorOptions } from './publisher/types.ts'
-import type { ReviewVerdict } from './review-format.ts'
+import type { ReviewCapacityReason, ReviewVerdict } from './review-format.ts'
 import { openProblemMark } from './action/show-ending.ts'
 import { blocksMerge, hasFailedPartial, hasRequestWithoutFinding, isFinished, readResultMarker } from './core/result.ts'
 import { githubId, githubObject } from './github-auth.ts'
 import { isReviewAuthor } from './publisher/types.ts'
-import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, formatOverviewMarker, readFinishedReview, readReviewResult } from './review-format.ts'
+import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, formatOverviewMarker, readFinishedReview, readReviewResult, reviewRetryForRevision } from './review-format.ts'
 
 export interface ReviewRevision {
   headSha: string
@@ -34,12 +34,13 @@ interface Blocker {
 
 const outcomes = ['disabled', 'skipped', 'failed', 'no_push', 'pushed'] as const
 export type RepairOutcome = typeof outcomes[number]
+export type ReviewDelayReason = ReviewCapacityReason | NonNullable<ReviewResult['deferredReason']>
 
 export type PullRequestReview
   = | { status: 'unverified', reason: string }
     | { status: 'missing' }
     | { status: 'completed', verdict: ReviewVerdict, commentId: number, problems: readonly StoredProblem[], revision: ReviewRevision, repair?: RepairOutcome }
-    | { status: 'stale' | 'incomplete' | 'waiting' | 'reviewing' | 'skipped', commentId: number, previousBlocker?: Blocker }
+    | { status: 'stale' | 'incomplete' | 'waiting' | 'reviewing' | 'skipped', commentId: number, previousBlocker?: Blocker, capacityReason?: ReviewDelayReason }
 
 export function repairMarker(revision: ReviewRevision, prNumber: number, commentId: number, outcome: RepairOutcome, untilClosed: boolean) {
   const mark = untilClosed ? openProblemMark(prNumber) : `pulld:review:pr-${prNumber}`
@@ -246,5 +247,7 @@ export function resolvePullRequestReview(input: PullRequestReviewInput): PullReq
     const repair = verdict.result === 'blocked' ? readRepair(input, commentId, selected.updated_at) : undefined
     return { status: 'completed', verdict: verdict.result, commentId, problems: previous?.problems ?? verdict.problems, revision, ...(repair ? { repair } : {}) }
   }
-  return { status: unfinishedState(result), commentId, ...prior }
+  const retry = reviewRetryForRevision(body, revision)
+  const capacityReason = retry?.reason === 'deferred' ? result?.deferredReason ?? retry.reason : retry?.reason
+  return { status: unfinishedState(result), commentId, ...prior, ...(capacityReason ? { capacityReason } : {}) }
 }

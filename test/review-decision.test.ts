@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer'
 import { describe, expect, it } from 'vitest'
 import { formatResultMarker } from '../src/core/result.ts'
 import { resolvePullRequestReview } from '../src/index.ts'
+import { renderWorkingStatusComment } from '../src/review-format.ts'
 
 const revision = { headSha: 'a'.repeat(40), baseRef: 'main', baseSha: 'b'.repeat(40) }
 const trust = { appId: 123 }
@@ -22,6 +23,43 @@ function comment(result: string, id: number, full = true, partial = false) {
 const blocked = comment('blocked', 3)
 const waiting = comment('waiting', 1, false)
 const ready = comment('ready', 4)
+
+describe('why a review could not finish', () => {
+  it.each([
+    ['spent', 'deferred', 'deferred', 'daily_budget'],
+    ['paused', 'deferred', 'deferred', 'paused'],
+    ['limit', 'deferred', 'deferred', 'plan_limit'],
+    ['busy', 'deferred', 'deferred', 'deferred'],
+    ['busy', 'waiting', 'daemon_busy', 'daemon_busy'],
+    ['waiting', 'waiting', 'daemon_offline', 'daemon_offline'],
+    ['limit', 'incomplete', 'provider_capacity', 'provider_capacity'],
+  ] as const)('reports %s for %s without losing a previous blocker', (state, result, reason, capacityReason) => {
+    const body = renderWorkingStatusComment({
+      prNumber: input.prNumber,
+      headSha: revision.headSha,
+      status: { state, result },
+      retry: { ...revision, reason },
+      previousReview: { result: 'blocked', problems: [] },
+    })
+    const decision = resolvePullRequestReview({ ...input, comments: [{ ...waiting, body }] })
+    expect(decision).toMatchObject({
+      status: result === 'waiting' ? 'waiting' : 'incomplete',
+      capacityReason,
+      previousBlocker: { verdict: 'blocked' },
+    })
+  })
+
+  const old = comment('deferred', 6, false)
+  old.body = old.body.replace('\n', `\n<!-- pulld:retry:v1:deferred:${revision.headSha}:${revision.baseSha}:main -->\n`)
+  it('reports only the stored reason when an older comment mentions a budget', () => {
+    const body = `${old.body}\nThe reviews for today are used up.`
+    expect(resolvePullRequestReview({ ...input, comments: [{ ...old, body }] })).toMatchObject({ capacityReason: 'deferred' })
+  })
+
+  it.each([{ headSha: 'd'.repeat(40) }, { baseSha: 'd'.repeat(40) }, { baseRef: 'next' }])('ignores a retry for a different revision %j', (change) => {
+    expect(resolvePullRequestReview({ ...input, ...change, comments: [old] })).not.toHaveProperty('capacityReason')
+  })
+})
 
 it.each([[waiting, blocked], [blocked, waiting]])('uses the completed review regardless of page order', (a, b) => {
   expect(resolvePullRequestReview({ ...input, comments: [a, b] })).toMatchObject({ status: 'completed', verdict: 'blocked', commentId: 3 })
