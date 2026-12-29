@@ -103,8 +103,9 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
   }
 
   const applySnapshot = (repository: WatchedRepository, found: OpenPullRequest[], now: number): void => {
-    const yours = found.filter(item => item.owner._tag !== 'SomeoneElse')
-    repository.others = found.length - yours.length
+    const yours = found.filter(item => item.owner._tag === 'Yours' || item.owner._tag === 'Excluded')
+    const unknown = new Set(found.filter(item => item.owner._tag === 'Unknown').map(item => keyOf({ repository: repository.name, number: item.number })))
+    repository.others = found.filter(item => item.owner._tag === 'SomeoneElse').length
     const seen = new Set(yours.map(item => keyOf({ repository: repository.name, number: item.number })))
 
     for (const item of yours) {
@@ -133,7 +134,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
 
     repository.known = true
 
-    for (const entry of state.pullRequests.filter(item => item.repository === repository.name && !seen.has(keyOf(item)))) {
+    for (const entry of state.pullRequests.filter(item => item.repository === repository.name && !seen.has(keyOf(item)) && !unknown.has(keyOf(item)))) {
       open.delete(keyOf(entry))
       if (entry.progress._tag === 'Reviewed' || entry.progress._tag === 'NotReviewed')
         continue
@@ -144,7 +145,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
         ? { _tag: 'Reviewed', result: entry.progress.review.result, at: now, unposted: entry.progress.review }
         : { _tag: 'NotReviewed', cause: 'closed', at: now, reason: 'It closed before the review finished.' })
     }
-    pruneClosed(state, entry => entry.repository !== repository.name || open.has(keyOf(entry)))
+    pruneClosed(state, entry => entry.repository !== repository.name || open.has(keyOf(entry)) || unknown.has(keyOf(entry)))
   }
 
   const setProblem = (repository: WatchedRepository, problem: WatchedRepository['problem']): void => {

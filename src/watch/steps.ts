@@ -49,7 +49,7 @@ export function createOwnerReader({ profile, profilePath, readAccountId }: {
     if (author !== undefined && (author === you || person.mineIds.includes(author)))
       return ok({ _tag: 'Excluded', reason: planLogin.reason })
     if (author !== undefined && missedMineLookup)
-      return err({ _tag: 'Transient', message: 'GitHub did not answer who owns an account in your "mine" list.' })
+      return ok({ _tag: 'Unknown' })
     return ok({ _tag: 'SomeoneElse' })
   }
 }
@@ -57,7 +57,9 @@ export function createOwnerReader({ profile, profilePath, readAccountId }: {
 /** Reasons that say nothing about the change. Right after a push, the checks of the repository still run. */
 const CHECKS_STILL_RUN = new Set(['CI pending', 'CI unverified'])
 
-function readResult({ verdict, blockingCount, riskFlag, context, partial, reading, outcome, report }: LocalReviewResult): ReviewResult {
+function readResult({ status, verdict, blockingCount, riskFlag, context, partial, reading, outcome, report }: LocalReviewResult): ReviewResult {
+  if (status === 'no_changes')
+    return reading?.leftOut ? { _tag: 'NoChanges', reason: reading.leftOut } : { _tag: 'NoChanges' }
   if (verdict === 'blocked')
     return { _tag: 'Problems', count: Math.max(1, blockingCount) }
   if (verdict === 'dismiss')

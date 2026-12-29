@@ -912,4 +912,41 @@ describe('pulldemon watch: gh event listen wakeups', () => {
     await pass(0)
     await ended
   })
+
+  it('still reviews verified pull requests while another pull request has unknown ownership', async () => {
+    const started: number[] = []
+    let owner2Resolved = false
+    const controller = new AbortController()
+    const state = createWatchState([REPO], 20, Date.now())
+    const ended = runWatch({
+      state,
+      save: next => writeWatchState(world.path, next),
+      poll: async () => ok({
+        _tag: 'Changed',
+        pullRequests: [
+          { number: 1, title: 'Mine', url: `https://github.com/${REPO}/pull/1`, draft: false, headSha: sha('aa'), baseRef: 'main', pushedAt: Date.now() - 2 * MINUTE, owner: { _tag: 'Yours' } },
+          { number: 2, title: 'Agent', url: `https://github.com/${REPO}/pull/2`, draft: false, headSha: sha('bb'), baseRef: 'main', pushedAt: Date.now() - 2 * MINUTE, owner: owner2Resolved ? { _tag: 'Yours' } : { _tag: 'Unknown' } },
+        ],
+      }),
+      steps: {
+        review: async (request) => {
+          started.push(request.number)
+          return ok({ result: { _tag: 'Clear' }, headSha: request.headSha, baseSha: sha('base'), body: 'ok' })
+        },
+        post: async () => ok({ url: 'https://github.com/acme/app/pull/1#issuecomment-1' }),
+      },
+      signal: controller.signal,
+    })
+
+    await pass(SECOND)
+    expect(started).toEqual([1])
+
+    owner2Resolved = true
+    await pass(MINUTE)
+    expect(started).toEqual([1, 2])
+
+    controller.abort()
+    await pass(0)
+    await ended
+  })
 })

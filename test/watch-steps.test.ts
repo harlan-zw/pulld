@@ -68,10 +68,10 @@ describe('whose pull requests pulldemon watch reviews', () => {
     expect(lookups).toEqual(['user', 'user'])
   })
 
-  it('retries instead of hiding an agent pull request when a "mine" lookup fails', async () => {
+  it('marks ownership unknown instead of hiding or stalling when a "mine" lookup fails', async () => {
     const { read, lookups } = owners({ mine: ['ana-agent[bot]'] }, { user: 7 })
-    expect(await read(pull(AGENT))).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient' } })
-    expect(await read(pull(AGENT))).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient' } })
+    expect(await read(pull(AGENT))).toEqual(ok({ _tag: 'Unknown' }))
+    expect(await read(pull(AGENT))).toEqual(ok({ _tag: 'Unknown' }))
     expect(lookups).toEqual(['user', 'users/ana-agent%5Bbot%5D', 'users/ana-agent%5Bbot%5D'])
   })
 })
@@ -202,7 +202,7 @@ describe('the review step of pulldemon watch', () => {
     const empty = result({ status: 'no_changes', verdict: 'no_changes', renderedMarkdown: '' })
     const { publish, steps: { review, post } } = steps(ok(empty))
     const reviewed = await review(request)
-    expect(reviewed).toEqual(ok({ result: { _tag: 'Clear' }, headSha: request.headSha, baseSha: 'b'.repeat(40), body: '' }))
+    expect(reviewed).toEqual(ok({ result: { _tag: 'NoChanges' }, headSha: request.headSha, baseSha: 'b'.repeat(40), body: '' }))
     if (reviewed._tag !== 'Ok')
       return
     expect(await post(request, reviewed.value)).toEqual(ok({}))
