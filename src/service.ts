@@ -54,6 +54,7 @@ export const FORBIDDEN_SERVICE_MOUNT_SUFFIXES: readonly string[] = [
   '.aws',
   '.config/gh',
   '.config/pulld/daemon.env',
+  '.config/pulld/watch.env',
   '.config/pulld/e2ee.key',
   '.git-credentials',
   '.gnupg',

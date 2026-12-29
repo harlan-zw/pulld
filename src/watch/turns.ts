@@ -7,7 +7,8 @@ const MINUTE_MS = 60_000
 export const RETRY_MS = [MINUTE_MS, 10 * MINUTE_MS]
 export const POST_RETRY_MS = [MINUTE_MS, 10 * MINUTE_MS, 60 * MINUTE_MS]
 export const LIMIT_WITHOUT_RESET_MS = 30 * MINUTE_MS
-export const LOGIN_RETRY_MS = 15 * MINUTE_MS
+/** The check is free, so a person who signs in does not wait long. */
+export const LOGIN_RETRY_MS = 5 * MINUTE_MS
 
 /** When a pull request may start its next step, or undefined when nothing is left to do. */
 export function dueAt({ progress }: WatchedPullRequest): number | undefined {
