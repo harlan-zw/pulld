@@ -573,6 +573,12 @@ export function formatReviewedShaMarker(headSha: string): string {
   return `<!-- pulld:reviewed-sha:${headSha} -->`
 }
 
+/** The run that can finish a partial review. */
+function runToRetry({ partial, runUrl }: { partial?: PartialReview, runUrl?: string }): { runUrl?: string } {
+  const safe = partial?.retry && sanitizeHttpsUrl(runUrl)
+  return safe ? { runUrl: safe } : {}
+}
+
 function reviewedCommitMarkers(input: CanonicalReviewInput | LegacyReviewInput): string[] {
   // A retry reads its marker from the second line, so it must come first.
   if (input.partial)
@@ -1588,6 +1594,7 @@ export function canonicalReview(input: CanonicalReviewInput) {
       result: verdict,
       ...(input.partial ? { partial: true } : {}),
       ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}),
+      ...runToRetry(input),
       ...(riskLabel && (verdict === 'review' || verdict === 'delicate') ? { flag: riskLabel } : {}),
       ...(effectiveValue !== undefined ? { value: effectiveValue } : {}),
       ...(input.scoreBreakdown?.risk ? { risk: input.scoreBreakdown.risk } : {}),
@@ -1749,7 +1756,7 @@ export function legacyReviewHeader(input: LegacyReviewInput): string {
     ...reviewedCommitMarkers(input),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}), ...(riskLabel ? { flag: riskLabel } : {}), problems: [...input.closedProblems ?? []], ...(input.lostBlockers || input.partial ? { lostBlockers: input.lostBlockers ?? 0 } : {}), ...unclearedReview(input.partial, result) }),
+    formatResultMarker({ result, ...(input.partial ? { partial: true } : {}), ...(input.partial?.failedCommit ? { failedCommit: input.partial.failedCommit } : {}), ...runToRetry(input), ...(riskLabel ? { flag: riskLabel } : {}), problems: [...input.closedProblems ?? []], ...(input.lostBlockers || input.partial ? { lostBlockers: input.lostBlockers ?? 0 } : {}), ...unclearedReview(input.partial, result) }),
   ].join('\n')
 }
 

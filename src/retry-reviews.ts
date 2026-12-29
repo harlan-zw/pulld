@@ -41,6 +41,8 @@ function readRoom(daemon: DaemonControlStatus): { reviews: number, reason: strin
   const lane = daemon.lanes.review
   if (!daemon.connected || daemon.draining)
     return none('The daemon of this machine is not connected.')
+  if (!daemon.allowedLanes.includes('review'))
+    return none('This machine does no reviews.')
   if (lane.paused)
     return none('Reviews are paused on this machine.')
   if (!daemon.drivers.some(driver => driver.ready && driver.reviews !== false && !driver.cooldownRemainingSec))
@@ -48,7 +50,7 @@ function readRoom(daemon: DaemonControlStatus): { reviews: number, reason: strin
   if (lane.maxJobsPerDay !== null && lane.maxJobsPerDay - lane.todayCount < JOBS_PER_REVIEW)
     return none('The reviews for today are used up.')
   const leftToday = lane.maxJobsPerDay === null ? Infinity : Math.floor((lane.maxJobsPerDay - lane.todayCount) / JOBS_PER_REVIEW)
-  return { reviews: Math.max(0, Math.min(leftToday, lane.maxConcurrency - lane.active)), reason: 'This machine is busy. The next retry can start it.' }
+  return { reviews: Math.max(0, Math.min(leftToday, lane.maxConcurrency - lane.active, daemon.maxConcurrency - daemon.activeJobs)), reason: 'This machine is busy. The next retry can start it.' }
 }
 
 function readRunId(repo: string, runUrl: string | undefined): string | undefined {

@@ -2,14 +2,14 @@ import type { DaemonControlStatus } from '../src/daemon.ts'
 import { describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { formatReviewRetries, runReviewRetries } from '../src/retry-reviews.ts'
-import { renderWorkingStatusComment } from '../src/review-format.ts'
+import { renderCanonicalReviewComment, renderLegacyReviewComment, renderWorkingStatusComment } from '../src/review-format.ts'
 
 const repo = 'owner/repo'
 const base = { ref: 'main', sha: 'b'.repeat(40) }
 const headOf = (number: number) => String(number).repeat(40).slice(0, 40)
 
 /** Pull requests whose review was put off, as our own comment records it. */
-function github(numbers: number[], comment: { login?: string, headSha?: string, run?: string } = {}): typeof fetch {
+function github(numbers: number[], comment: { login?: string, headSha?: string, run?: string, body?: string } = {}): typeof fetch {
   return async (input) => {
     const path = new URL(String(input)).pathname.replace(`/repos/${repo}`, '')
     if (path === '/pulls')
@@ -19,7 +19,7 @@ function github(numbers: number[], comment: { login?: string, headSha?: string, 
       return Response.json([{
         id: number,
         user: { login: comment.login ?? 'my-app[bot]' },
-        body: renderWorkingStatusComment({
+        body: comment.body ?? renderWorkingStatusComment({
           prNumber: number,
           headSha: headOf(number),
           runUrl: comment.run ?? `https://github.com/${repo}/actions/runs/90${number}`,
@@ -85,11 +85,38 @@ describe('start the reviews that no machine had room for', () => {
     expect(reruns(calls)).toEqual(['gh run rerun 901 --repo owner/repo', 'gh run rerun 902 --repo owner/repo'])
   })
 
+  const partial = {
+    prNumber: 1,
+    repository: repo,
+    headSha: headOf(1),
+    runUrl: `https://github.com/${repo}/actions/runs/77`,
+    partial: {
+      reason: 'The security check did not finish',
+      unreadParts: [],
+      omittedFiles: [],
+      retry: { headSha: headOf(1), baseSha: base.sha, baseRef: base.ref, reason: 'daemon_busy' as const },
+    },
+  }
+  it.each([
+    ['a scored review', renderCanonicalReviewComment({ ...partial, value: 80, findings: [] })],
+    ['a review without a score', renderLegacyReviewComment({ ...partial, event: 'COMMENT', body: 'Looks fine.' })],
+  ])('starts %s again when its security check is missing', async (_, body) => {
+    const { calls, exec } = gh()
+    expect((await retry([1], machine(), exec, { comment: { body } })).entries).toMatchObject([{ status: 'started' }])
+    expect(reruns(calls)).toEqual(['gh run rerun 77 --repo owner/repo'])
+  })
+
   it('starts only as many as the machine can review now', async () => {
     const { calls, exec } = gh()
     const result = await retry([1, 2, 3], machine({ active: 2 }), exec)
     expect(result.entries.map(entry => entry.status)).toEqual(['started', 'waiting', 'waiting'])
     expect(reruns(calls)).toHaveLength(1)
+  })
+
+  it('counts every job of the machine, not only its reviews', async () => {
+    const { exec } = gh()
+    const result = await retry([1, 2], machine({}, { activeJobs: 3 }), exec)
+    expect(result.entries.map(entry => entry.status)).toEqual(['started', 'waiting'])
   })
 
   it('keeps room for the security check of each review', async () => {
@@ -101,6 +128,7 @@ describe('start the reviews that no machine had room for', () => {
   it.each([
     ['the reviews of today are used up', machine({ todayCount: 40 }), /used up/],
     ['a person paused reviews', machine({ paused: true }), /paused/],
+    ['the machine takes no reviews', machine({}, { allowedLanes: ['patch'] }), /no reviews/],
     ['the machine has no connection', machine({}, { connected: false }), /not connected/],
     ['every AI program waits for its plan', machine({}, { drivers: [{ id: 'claude', ready: true, cooldownRemainingSec: 60, reviews: true }] }), /ready/],
   ])('starts nothing when %s', async (_, daemon, reason) => {
