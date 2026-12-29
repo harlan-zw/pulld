@@ -1,7 +1,8 @@
-import type { ReviewFindingProposal, TrustTier } from '../protocol.ts'
+import type { ReviewFindingProposal } from '../protocol.ts'
 import type { SystemRiskProfile } from './classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './merge-risk.ts'
 import type { SpecialistRole } from './policy.ts'
+import { isProtectedPath, matchesGlob } from '../profile.ts'
 import { findingFingerprint, FOLLOW_UP_CONFIDENCE_FLOOR } from '../review-format.ts'
 import { isPureLockfile, isPureTestFile } from './merge-risk.ts'
 import { hasAdvisoryFindingRisk, isBlockingFinding, sanitizeConfidence } from './scoring.ts'
@@ -17,7 +18,10 @@ export interface SecurityPassGateInput {
   isAutoMergeCandidate: boolean
   isCveFastTrack?: boolean
   isExternalFork?: boolean
-  trustTier?: TrustTier
+  /** Nobody could confirm that the author belongs to the repository. */
+  isOutsideAuthor?: boolean
+  /** Paths that the owner protects, beside our own list. */
+  protectedPaths?: readonly string[]
   systemProfile?: SystemRiskProfile
 }
 
@@ -35,7 +39,7 @@ export interface CveFastTrackInput {
   ciPassing: boolean
 }
 
-const SECURITY_BOUNDARY_PATH_PATTERN = /(?:^|\/)(?:auth|oauth|oidc|jwt|session|token|secret|credential|crypto|cipher|hash|hmac|sign|verify|permission|rbac|acl|policy|sandbox|bwrap|relay|webhook|proxy|middleware|server\/api|api\/|routes\/|workers?\/|billing|payment|stripe|sql|query|migration|database|db\/|schema|exec|spawn|shell|process-runner)/i
+const SECURITY_BOUNDARY_PATH_PATTERN = /(?:^|\/)(?:auth|oauth|oidc|jwt|session|token|secret|credential|crypto|cipher|hash|hmac|sign|verify|permission|rbac|acl|policy|sandbox|bwrap|relay|webhook|proxy|middleware|server\/api|api\/|routes\/|workers?\/|billing|payment|stripe|sql|query|migration|database|db\/|schemas?(?:[/.]|$)|exec|spawn|shell|process-runner)/i
 
 const ADVISORY_ID_PATTERN = /\b(?:CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})\b/gi
 const DEPENDENCY_MANIFEST_PATTERN = /(?:^|\/)(?:package\.json|pnpm-workspace\.yaml|pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?)$/i
@@ -127,6 +131,16 @@ export function buildDedicatedSecurityPrompt(
   return parts.join(' ')
 }
 
+const COPY_RULES = /(?:^|\/)COPY\.md$/i
+
+/** `COPY.md` holds public words. Most features change it, and no program reads it, so it is no reason alone. */
+function protectsMoreThanCopy(input: SecurityPassGateInput): boolean {
+  const own = input.protectedPaths ?? []
+  const paths = input.files.flatMap(file => file.previousFilename === null ? [file.path] : [file.path, file.previousFilename])
+  return input.floor.hasProtectedPaths
+    && (!paths.some(path => COPY_RULES.test(path)) || paths.some(path => COPY_RULES.test(path) ? own.some(pattern => matchesGlob(path, pattern)) : isProtectedPath(path, own)))
+}
+
 /**
  * Risk-gated decision for running a dedicated second security review pass.
  *
@@ -157,14 +171,14 @@ export function shouldRunDedicatedSecurityPass(input: SecurityPassGateInput): Se
   const reasons: string[] = []
   if (input.isCveFastTrack)
     reasons.push('CVE dependency fast-track')
-  if (input.floor.hasProtectedPaths)
+  if (protectsMoreThanCopy(input))
     reasons.push('touches protected paths')
   if (input.floor.hasSensitivePaths)
     reasons.push('touches sensitive paths')
   if (input.isExternalFork)
     reasons.push('external fork pull request')
-  else if (input.trustTier === 'untrusted')
-    reasons.push('untrusted review')
+  else if (input.isOutsideAuthor)
+    reasons.push('author outside the repository')
   if (input.isAutoMergeCandidate)
     reasons.push('zero-human auto-merge candidate')
 
@@ -173,7 +187,7 @@ export function shouldRunDedicatedSecurityPass(input: SecurityPassGateInput): Se
     reasons.push(`touches security boundary (${boundaryFiles.slice(0, 3).join(', ')})`)
 
   if (reasons.length === 0)
-    return { _tag: 'Skip', reason: 'No security boundary, sensitive path, external fork, or zero-human auto-merge trigger.' }
+    return { _tag: 'Skip', reason: 'No security boundary, sensitive path, outside author, or zero-human auto-merge trigger.' }
 
   return {
     _tag: 'Run',

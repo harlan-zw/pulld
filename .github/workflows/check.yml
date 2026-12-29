@@ -44,6 +44,8 @@ jobs:
           # Not on PATH, because other tests need a machine without Codex.
           echo "PULLD_TEST_CODEX=$RUNNER_TEMP/codex/node_modules/.bin/codex" >> "$GITHUB_ENV"
       - run: pnpm check
+        env:
+          PULLDEMON_NEEDS_DATE: '1'
       - name: Verify bundled action is up to date
         run: git diff --exit-code -- dist/action.mjs
   review-cost:

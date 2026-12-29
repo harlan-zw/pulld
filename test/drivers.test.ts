@@ -813,6 +813,17 @@ describe('claude driver', () => {
     })
   })
 
+  it('passes on the model that Claude names, because the family name alone says no version', async () => {
+    const { spawn } = createMockSpawn([{ pid: 1, stdoutChunks: [
+      `${JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', model: 'claude-opus-5-6' })}\n`,
+      `${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 's', result: VALID_COMMENT_BLOCK })}\n`,
+    ] }])
+    const { ctx } = makeContext({ model: 'opus' })
+    const onModel = vi.fn()
+    await createClaudeDriver({ spawn, checkGuard: async () => ok(undefined), env: { PATH: '/usr/bin', HOME: '/home/test' } }).run({ ...ctx, onModel })
+    expect(onModel.mock.calls).toEqual([['claude-opus-5-6']])
+  })
+
   it('enforces untrusted tier flags, attaches PreToolUse guard, streams live agent.log, and resumes with --resume', async () => {
     const { spawn, calls } = createMockSpawn([
       {
@@ -1032,6 +1043,37 @@ describe('claude driver', () => {
     expect(calls[0]!.options.env).toMatchObject({ CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' })
   })
 
+  it.each<[string, Record<string, string>, Partial<JobSpec>, Record<string, string>]>([
+    ['a review', {}, {}, { FORCE_PROMPT_CACHING_5M: '1' }],
+    ['a person who chose a time', { CLAUDE_CODE_PROMPT_CACHE_TTL: '1h' }, {}, { CLAUDE_CODE_PROMPT_CACHE_TTL: '1h' }],
+    ['a person who turned the cache off', { DISABLE_PROMPT_CACHING_OPUS: '1' }, {}, { DISABLE_PROMPT_CACHING_OPUS: '1' }],
+    // A repair waits for the checks between two answers, and that can take longer than five minutes.
+    ['a repair', {}, { trigger: 'repair' }, {}],
+  ])('asks for the short prompt cache in %s', async (_name, chosen, job, expected) => {
+    const { spawn, calls } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+    await createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana', ...chosen } }).run(makeContext({ job: makeJob(job) }).ctx)
+    expect(Object.fromEntries(Object.entries(calls[0]!.options.env!).filter(([name]) => /PROMPT_CACH/.test(name)))).toEqual(expected)
+  })
+
+  it.each([['a job that has skills', true], ['a job without skills', false]])('lets Claude open the skills of the operator in %s', async (_name, hasSkills) => {
+    const agentConfigDir = await mkdtemp(join(tmpdir(), 'pulld-skills-'))
+    const skills = join(agentConfigDir, 'skills')
+    if (hasSkills)
+      await mkdir(skills)
+    try {
+      const { spawn, calls } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'result', is_error: false, result: VALID_COMMENT_BLOCK })}\n`] }])
+      await createClaudeDriver({ spawn, env: { PATH: '/usr/bin', HOME: '/home/ana' } }).run(makeContext({ job: makeJob({ trustTier: 'trusted' }), sandbox: { workspaceDir: '/tmp/ws', agentConfigDir, mcps: {} } }).ctx)
+      const { args } = calls[0]!
+      expect(args.includes('--add-dir')).toBe(hasSkills)
+      // The option takes every word after it, so another option must follow.
+      if (hasSkills)
+        expect(args.slice(args.indexOf('--add-dir') + 1).slice(0, 2)).toEqual([skills, expect.stringMatching(/^--/)])
+    }
+    finally {
+      await rm(agentConfigDir, { recursive: true, force: true })
+    }
+  })
+
   it('enables trusted tools, strict mcpConfigPath, wrapCommand, and handles abort signal', async () => {
     const { spawn, calls } = createMockSpawn([
       {
@@ -1201,16 +1243,16 @@ describe('claude driver', () => {
 
 describe('review finding lines', () => {
   const finding = { summary: 'Bug', proof: 'It breaks.', severity: 'high', confidence: 90 }
-  const review = (findings: unknown[]) => JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings }] })
+  const review = (findings: unknown[], priorChecks?: unknown[]) => JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings, priorChecks }] })
 
-  async function reviewWith(files: Record<string, string>, findings: unknown[], metadata: Record<string, boolean> = {}, linkTo?: string) {
+  async function reviewWith(files: Record<string, string>, findings: unknown[], metadata: Record<string, boolean> = {}, linkTo?: string, priorChecks?: unknown[]) {
     const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-lines-'))
     try {
       for (const [name, text] of Object.entries(files))
         await writeFile(join(workspaceDir, name), text)
       if (linkTo)
         await symlink(linkTo, join(workspaceDir, 'link'))
-      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: review(findings) })}\n`] }])
+      const { spawn } = createMockSpawn([{ stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: review(findings, priorChecks) })}\n`] }])
       const { ctx, events } = makeContext({
         job: makeJob({ allowedOutputs: ['post_review'], metadata }),
         sandbox: { workspaceDir, agentConfigDir: '/tmp/pulld-config', mcps: {} },
@@ -1290,6 +1332,31 @@ describe('review finding lines', () => {
   it('leaves lines alone when the workspace has no patch', async () => {
     const { result } = await reviewWith({}, [{ ...finding, path: 'a.ts', line: 7, quote: 'const last = 3' }])
     expect(result.review.findings).toEqual([{ ...finding, path: 'a.ts', line: 7 }])
+  })
+
+  describe('in the answers about earlier problems', () => {
+    // The first file of a patch has six lines above its first line, when it is new.
+    const created = ['diff --git a/new.ts b/new.ts', 'new file mode 100644', 'index 0000000..1111111', '--- /dev/null', '+++ b/new.ts', '@@ -0,0 +1,20 @@', ...Array.from({ length: 20 }, (_, i) => `+const line${i + 1} = ${i + 1}`), ''].join('\n')
+    const [one, two] = ['1'.repeat(64), '2'.repeat(64)]
+    const context = JSON.stringify({ priorFindings: [{ fingerprint: one, path: 'new.ts', line: 3 }, { fingerprint: two, path: 'a.ts', line: 101 }] })
+    const files = { '.pulld-diff.patch': `${created}${patch}`, '.pulld-context.json': context }
+
+    it('follows the finding that the same answer places by its text', async () => {
+      const { result } = await reviewWith(files, [{ ...finding, path: 'new.ts', line: 16, quote: 'const line10 = 10' }], {}, undefined, [{ id: one, answer: 'still there', line: 16 }])
+      expect(result.review).toMatchObject({ findings: [{ line: 10 }], priorChecks: [{ id: one, answer: 'still there', line: 10 }] })
+    })
+
+    it('leaves the line alone without such a finding, because it can be right', async () => {
+      const row = `${created}${patch}`.split('\n').indexOf('+const last = 3') + 1
+      const checks = [{ id: two.slice(0, 16), answer: 'still there', line: row }]
+      const { result } = await reviewWith(files, [{ ...finding, path: 'new.ts', line: row }], {}, undefined, checks)
+      expect(result.review.priorChecks).toEqual(checks)
+    })
+
+    it('leaves the line alone when nobody knows the file', async () => {
+      const { result } = await reviewWith(files, [], {}, undefined, [{ id: '3'.repeat(64), answer: 'gone', line: 900 }])
+      expect(result.review.priorChecks).toEqual([{ id: '3'.repeat(64), answer: 'gone', line: 900 }])
+    })
   })
 
   it('asks for the source line and its text', () => {
@@ -1587,6 +1654,7 @@ describe('codex driver', () => {
       id: 'codex',
       ready: true,
       detail: 'Logged in using ChatGPT',
+      trustTiers: ['trusted'],
     })
     expect(calls[0]!.args).toEqual(['login', 'status'])
 
@@ -1604,7 +1672,8 @@ describe('codex driver', () => {
     if (runResult._tag !== 'Ok')
       return
 
-    expect(runResult.value.sessionId).toBe('thread-abc')
+    // Untrusted no-shell runs are always --ephemeral and never persist a session id.
+    expect(runResult.value.sessionId).toBeUndefined()
     expect(runResult.value.usage).toEqual({ inputTokens: 210, cachedInputTokens: 50, outputTokens: 80, costUsd: null })
     expect(runResult.value.proposals).toHaveLength(1)
     expect(pids).toEqual([22001])
@@ -1612,7 +1681,7 @@ describe('codex driver', () => {
 
     const untrustedCall = calls[1]!
     expect(untrustedCall.options.detached).toBe(true)
-    // test/start-folder.test.ts covers the settings.
+    // test/start-folder.test.ts and test/codex-noshell.test.ts cover the settings.
     const withoutSettings = (args: string[]): string[] => args.filter((arg, index) => arg !== '-c' && args[index - 1] !== '-c')
     expect(withoutSettings(untrustedCall.args)).toEqual([
       'exec',
@@ -1625,9 +1694,18 @@ describe('codex driver', () => {
       '/tmp/ws',
       '--ignore-user-config',
       '--ignore-rules',
+      '--strict-config',
+      '--web-search',
+      'disabled',
+      '--no-subagents',
       '-',
     ])
-    expect(untrustedCall.args.join(' ')).not.toContain('mcp')
+    // User-configured MCPs from ctx.sandbox.mcps are never passed to untrusted turns; only the internal read-only pulld MCP is configured.
+    expect(untrustedCall.args.join(' ')).not.toContain('mcp.js')
+    expect(untrustedCall.args.join(' ')).toContain('mcp_servers.pulld=')
+    expect(untrustedCall.options.env?.CODEX_EXEC_SERVER_URL).toBe('none')
+    expect(untrustedCall.options.env?.PULLD_CODEX_FILES_TOKEN).toMatch(/^[0-9a-f]{64}$/)
+    expect(untrustedCall.args.join(' ')).not.toContain(untrustedCall.options.env!.PULLD_CODEX_FILES_TOKEN!)
 
     const resumeResult = await driver.resume(ctx, 'thread-abc', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
@@ -2989,7 +3067,7 @@ describe('driver registry & failover selection', () => {
   })
 })
 
-describe('a limit for one minute', () => {
+describe('a limit that is not the plan', () => {
   const gemini = (metric: string, quotaId: string) => ({
     message: `You exceeded your current quota, please check your plan and billing details. * Quota exceeded for metric: generativelanguage.googleapis.com/${metric}, limit: 250000. Please retry in 41.2s.`,
     details: [{ violations: [{ quotaId }] }],
@@ -3012,6 +3090,11 @@ describe('a limit for one minute', () => {
       gemini('generate_content_free_tier_requests', 'GenerateRequestsPerMinutePerProjectPerModel-FreeTier'),
       { message: 'This request would exceed your organization\'s rate limit of 30,000 input tokens per minute.' },
       { message: 'Rate limit reached for gpt-5 on tokens per min (TPM): Limit 30000, Used 1000, Requested 29500.' },
+      // Words of Claude Code 2.1.357.
+      { message: 'Server is temporarily limiting requests (not your usage limit).' },
+      { message: 'Extra usage is required for long context requests.' },
+      { message: 'Usage credits required for 1M context' },
+      { message: 'This request exceeds the token rate limit of your organization.' },
     ]) {
       const result = await run(error)
       expect(result._tag).toBe('Err')

@@ -11,6 +11,7 @@ import { closeSync, existsSync, fstatSync, openSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { claudeLoginPath } from './claude-environment.ts'
+import { renewClaudeLogin } from './claude-readiness.ts'
 import { codexHome } from './drivers/codex-login.ts'
 import { CODEX_KEY_READS_NOTHING, CODEX_SIGNED_OUT } from './drivers/codex.ts'
 import { createDefaultDrivers, createHttpDriver, isHttpDriverEnabled, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
@@ -19,7 +20,7 @@ import { checkMacLogin } from './mac-login.ts'
 import { openCodeModelRemedy } from './model-tier.ts'
 import { blocksNestedSandbox, explainMissingSandbox } from './sandbox-help.ts'
 import { buildBwrapCommand, detectSandboxBackend, findProgram, seatbeltTrustTiers } from './sandbox.ts'
-import { checkClaude, checkOwnReview } from './setup-help.ts'
+import { checkClaude, checkOwnReview, explainMissingClaude } from './setup-help.ts'
 import { readReviewMachine } from './trust-facts.ts'
 import { decideProviderAccess } from './trust.ts'
 import { err, ok } from './types.ts'
@@ -46,6 +47,18 @@ function describeSandbox({ detail, command, note }: SandboxProblem): ReadinessFa
     return describe({ detail, command })
   const next = [command && runThis(command.replaceAll('\n', '\n  ')), note].filter(Boolean).join('\n\n')
   return { detail, remedy: next, next }
+}
+
+/**
+ * The same help for a daemon that did not start. Its owner may have no terminal in that place.
+ * `reinstall` is the command that writes our service file again, when the daemon runs in that service.
+ */
+export function explainSandboxToDaemon(problem: SandboxProblem, reinstall?: string): string {
+  const { detail, remedy, next = remedy } = describeSandbox(problem)
+  const steps = problem.inContainer
+    ? ['Start the daemon on the machine itself, outside the container.', 'Does the container hide your own files and logins? Then you can set PULLD_OUTER_SANDBOX=1 instead. Pulldemon then starts no sandbox of its own.']
+    : [next, ...(reinstall && problem.changesPath ? [`The service has a PATH of its own, so then run:\n  ${reinstall}`] : [])]
+  return [detail, ...steps].join('\n\n')
 }
 
 /** Explains why a review did not start. The first line is the cause, and the next step is a command. */
@@ -130,8 +143,8 @@ interface LocalDriverOptions {
   access: ProviderAccess
   /** The command that a person typed, for messages that name the next one. */
   reviewCommand?: string
-  /** The result of `checkClaude`, when Claude Code is installed and its login is allowed. */
-  claude?: Promise<Result<void, SetupProblem>>
+  /** Asks what is wrong with Claude Code, or nothing. Only there when the person uses it and its login is allowed. */
+  claude?: () => Promise<Result<void, SetupProblem>>
   /** True when OLLAMA_HOST is there, but nothing answers and nobody named a model. */
   ignoreOllama?: boolean
 }
@@ -171,6 +184,15 @@ export function providerCredential(kind: ConcreteAgentBackend, env: NodeJS.Proce
 }
 
 const PROVIDER_LABELS: Record<ConcreteAgentBackend, string> = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', opencode: 'OpenCode', http: 'a local model' }
+
+const PLANS: Partial<Record<ConcreteAgentBackend, { login: string, destination: string }>> = {
+  claude: { login: 'Claude login', destination: 'Your code then goes to Anthropic, on your own plan.' },
+  codex: { login: 'ChatGPT login', destination: 'Your code then goes to OpenAI, on your own plan.' },
+}
+
+function findPlan(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv, sandboxed: boolean) {
+  return providerCredential(kind, env, sandboxed) === 'apiKey' ? undefined : PLANS[kind]
+}
 
 function findHttpModel({ env, profile, model }: LocalDriverOptions): string | undefined {
   return (model ?? profile?.models.http ?? env.PULLD_HTTP_MODEL ?? env.OLLAMA_MODEL)?.trim() || undefined
@@ -220,7 +242,7 @@ function providerRequirement(kind: ConcreteAgentBackend, options: LocalDriverOpt
     return
   if (kind !== 'claude')
     return 'The local review sandbox cannot use Antigravity host logins.'
-  return findProgram('claude', env.PATH) ? undefined : 'Claude Code is not installed.'
+  return options.claude || findProgram('claude', env.PATH) ? undefined : 'Pulldemon did not find Claude Code.'
 }
 
 export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriver[] {
@@ -229,11 +251,11 @@ export function createLocalReviewDrivers(options: LocalDriverOptions): AgentDriv
   const wrapProbe: WrapProbe | undefined = options.sandboxed && (options.platform ?? process.platform) === 'linux'
     ? (folder, ...command) => buildBwrapCommand({ workspaceDir: folder, agentConfigDir: folder, trustTier: 'untrusted' }, ...command)
     : undefined
-  return createDefaultDrivers({ ...options, codexPlanLogin, ...(wrapProbe ? { wrapProbe } : {}) }).map((driver) => {
+  return createDefaultDrivers({ ...options, codexPlanLogin, ...(wrapProbe ? { wrapProbe } : {}), ...(!options.sandboxed ? { skipCodexNoShellProbe: true } : {}) }).map((driver) => {
     const detail = providerRequirement(driver.id, options)
     const { claude } = options
     if (!detail && driver.id === 'claude' && claude) {
-      return { ...driver, probe: () => claude.then(checked => checked._tag === 'Ok'
+      return { ...driver, probe: () => claude().then(checked => checked._tag === 'Ok'
         ? { kind: 'claude', id: 'claude', ready: true, detail: 'Authenticated.' }
         : { kind: 'claude', id: 'claude', ready: false, detail: checked.error.detail }) }
     }
@@ -251,23 +273,33 @@ function keyAgent(options: LocalDriverOptions): 'codex' | 'opencode' {
   return onSeatbelt(options) || (options.sandboxed && blocksNestedSandbox()) ? 'opencode' : 'codex'
 }
 
-function otherWays(options: LocalDriverOptions, reviewCommand: string): string {
+function otherWays(options: LocalDriverOptions, reviewCommand: string, namesClaude = true): string {
   const { planLogin, chatGptLogin, apiKey } = options.access
   const agent = keyAgent(options)
   // Outside the sandbox, Codex can prefer a stored login to OPENAI_API_KEY.
   const key = options.sandboxed ? `OPENAI_API_KEY${agent === 'opencode' ? ' and PULLD_OPENCODE_MODEL' : ''}` : 'CODEX_API_KEY'
   const codexInstalled = findProgram('codex', options.env.PATH) !== undefined
+  // Codex needs its name in the command, because a login file of Claude Code stops every other choice of a login.
+  const chatGptPlan = [
+    '',
+    '  Your ChatGPT plan',
+    codexInstalled ? '    Run:' : '    Install Codex from https://learn.chatgpt.com/docs/codex/cli. Then run:',
+    '    codex login',
+    `    ${reviewCommand} --driver codex`,
+  ]
   return [
-    ...(planLogin._tag === 'Allowed'
-      ? [
-          'Use one of these:',
-          '',
-          '  Your Claude plan',
-          '    Install Claude Code from https://claude.com/claude-code. Then run:',
-          '    claude auth login',
-          ...(codexInstalled || chatGptLogin._tag === 'Refused' ? [] : ['', '  Your ChatGPT plan', '    Install Codex from https://learn.chatgpt.com/docs/codex/cli. Then run:', '    codex login']),
-        ]
-      : ['Use one of these instead:']),
+    ...(!namesClaude
+      ? ['Or use one of these:', ...(chatGptLogin._tag === 'Allowed' ? chatGptPlan : [])]
+      : planLogin._tag === 'Allowed'
+        ? [
+            'Use one of these:',
+            '',
+            '  Your Claude plan',
+            '    Install Claude Code from https://claude.com/claude-code. Then run:',
+            '    claude auth login',
+            ...(codexInstalled || chatGptLogin._tag === 'Refused' ? [] : chatGptPlan),
+          ]
+        : ['Use one of these instead:']),
     '',
     '  A model on this machine',
     '    Start Ollama. Set PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL. Then run:',
@@ -285,7 +317,8 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
   const unavailable = `The agent provider "${requested}" is unavailable. ${problem ?? ''}`.trim()
   const alternative = statuses.find(driver => driver.ready)
   // A person's code must not go to another company by surprise, so say where this command sends it.
-  const useInstead = alternative && `To use ${alternative.kind === 'claude' ? 'your Claude login' : PROVIDER_LABELS[alternative.kind]} instead, run:\n  ${reviewCommand} --driver ${alternative.kind}${alternative.kind === 'claude' ? '\nYour code then goes to Anthropic, on your own plan.' : ''}`
+  const plan = alternative && findPlan(alternative.kind, env, sandboxed)
+  const useInstead = alternative && `To use ${plan ? `your ${plan.login}` : PROVIDER_LABELS[alternative.kind]} instead, run:\n  ${reviewCommand} --driver ${alternative.kind}${plan ? `\n${plan.destination}` : ''}`
 
   // OpenCode has no model of its own here, so name the setting. Its status says this also when it is not installed.
   const modelRemedy = openCodeModelRemedy(options.model ?? options.profile?.models.opencode ?? env.PULLD_OPENCODE_MODEL)
@@ -326,20 +359,28 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
   // The person named Codex, so its own next step comes first.
   if (requested === 'codex' && signedOut)
     return signedOut
+  // Fixing Claude Code is the shortest way to a review, so name that first when it is installed.
+  const usesClaude = requested === 'claude' || (requested === 'auto' && options.profile?.driverOrder.includes('claude') !== false)
+  const claude = usesClaude ? await options.claude?.() : undefined
+  if (claude?._tag === 'Err') {
+    const failure = describe(claude.error)
+    const others = alternative
+      // The order in a profile says which one comes first. Our own setup wrote Claude first, so that is no choice.
+      ? [useInstead, requested === 'auto' && `To always use ${PROVIDER_LABELS[alternative.kind]} first, set this in ${localProfilePath(env)}:\n  driverOrder: [${[...new Set([alternative.kind, ...options.profile?.driverOrder ?? []])].join(', ')}]`]
+      // A login file can stay after the person removed Claude Code.
+      : [!findProgram('claude', env.PATH) && otherWays(options, reviewCommand, false)]
+    const next = [failure.next, ...others].filter(Boolean).join('\n\n')
+    return next === failure.next ? failure : { ...failure, remedy: next, next }
+  }
   if (alternative) {
     return {
       detail: requested === 'auto'
         ? 'No configured agent provider is ready for a local review.'
         : requested === 'http' && !problem ? 'You did not set up a local model.' : unavailable,
-      remedy: `Run "pulld review --driver ${alternative.kind}" or update your profile.`,
+      remedy: `Run "npx pulldemon review --driver ${alternative.kind}" or update your profile.`,
       ...(useInstead ? { next: useInstead } : {}),
     }
   }
-  // Fixing Claude Code is the shortest way to a review, so name only that when it is installed.
-  const claude = requested === 'auto' || requested === 'claude' ? await options.claude : undefined
-  if (claude?._tag === 'Err')
-    return describe(claude.error)
-
   if (signedOut)
     return signedOut
   // Its login is there, so "not set up" would be false. The detail names what stands in the way.
@@ -357,7 +398,7 @@ async function explainNotReady(options: LocalDriverOptions, statuses: readonly D
 
   return {
     detail: decision._tag === 'Refused' ? decision.reason : requested === 'auto' ? 'No AI provider is set up.' : unavailable,
-    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${keyAgent(options) === 'opencode' ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "pulld review --driver http".`,
+    remedy: `${apiKey._tag === 'Refused' && apiKey.setting ? `${apiKey.setting} ` : ''}${access.planLogin._tag === 'Allowed' ? 'Sign in to Claude Code, configure' : 'Configure'} ${keyAgent(options) === 'opencode' ? 'OpenCode with OPENAI_API_KEY and PULLD_OPENCODE_MODEL' : 'Codex or OpenCode with OPENAI_API_KEY'}, or select a local model with "npx pulldemon review --driver http".`,
     next: otherWays(options, reviewCommand),
   }
 }
@@ -366,7 +407,36 @@ function inOrder(drivers: readonly AgentDriver[], statuses: readonly DaemonDrive
   return drivers.flatMap(({ id }) => statuses.find(({ kind }) => kind === id) ?? [])
 }
 
-export async function probeLocalReview(options: LocalDriverOptions & {
+/** Asks the Claude Code of this person what is wrong with it. */
+async function askClaude(options: ProbeOptions): Promise<Result<void, SetupProblem>> {
+  const { env, platform, sandboxed, needsOwnReview } = options
+  if (onSeatbelt(options)) {
+    const login = await checkMacLogin(env)
+    return login._tag === 'Ok' && needsOwnReview ? checkOwnReview(env) : login
+  }
+  const login = sandboxed ? findClaudeLogin(env, platform) : undefined
+  if (login?._tag !== 'Err')
+    await renewClaudeLogin(options)
+  // The renewal goes on after a stop. A question beside it could renew the same old login, and lose it.
+  if (options.signal?.aborted)
+    return err({ detail: 'The review was stopped.', command: 'claude auth status' })
+  return checkClaude(env, login, undefined, needsOwnReview)
+}
+
+/**
+ * The question for Claude Code, and undefined when nothing shows that the person uses it. It starts at the first use,
+ * because it can talk to Anthropic, and a review on a local model must not do that.
+ */
+function claudeQuestion(options: ProbeOptions): LocalDriverOptions['claude'] {
+  const isInstalled = findProgram('claude', options.env.PATH) !== undefined
+  const missing = isInstalled ? undefined : explainMissingClaude(options.env)
+  if (!isInstalled && !missing)
+    return undefined
+  let answer: Promise<Result<void, SetupProblem>> | undefined
+  return () => answer ??= missing ? Promise.resolve(err(missing)) : askClaude(options)
+}
+
+type ProbeOptions = LocalDriverOptions & {
   profile: DaemonProfile
   drivers?: readonly AgentDriver[]
   requested?: AgentBackend
@@ -377,14 +447,19 @@ export async function probeLocalReview(options: LocalDriverOptions & {
   /** Set when a review on Claude would use Claude Code's own review command. */
   needsOwnReview?: boolean
   signal?: AbortSignal
-}): Promise<{ statuses: DaemonDriverStatus[], selection: Result<AgentDriver, ReadinessFailure> }> {
-  const { access, env, platform, profile, repositoryAgent, sandboxed, signal } = options
+  /** Gets a line when Claude Code needs long for the login. */
+  onProgress?: ((line: string) => void) | undefined
+}
+
+export async function probeLocalReview(options: ProbeOptions): Promise<{
+  statuses: DaemonDriverStatus[]
+  selection: Result<AgentDriver, ReadinessFailure>
+  /** Says that another company than usual gets the code. Show it before anything is sent. */
+  notice?: string
+}> {
+  const { access, env, profile, repositoryAgent, sandboxed, signal } = options
   // The caller's own drivers do not ask Claude Code, so nobody would wait for its answer.
-  const claude = !options.drivers && access.planLogin._tag === 'Allowed' && findProgram('claude', env.PATH)
-    ? onSeatbelt(options)
-      ? checkMacLogin(env).then(login => login._tag === 'Ok' && options.needsOwnReview ? checkOwnReview(env) : login)
-      : checkClaude(env, sandboxed ? findClaudeLogin(env, platform) : undefined, undefined, options.needsOwnReview)
-    : undefined
+  const claude = options.drivers || access.planLogin._tag === 'Refused' ? undefined : claudeQuestion(options)
   const drivers = options.drivers ?? createLocalReviewDrivers({ ...options, ...(claude ? { claude } : {}) })
   const spendsLogin = (kind: ConcreteAgentBackend): boolean => ['planLogin', 'chatGptLogin'].includes(providerCredential(kind, env, sandboxed))
   const requested = options.requested
@@ -410,13 +485,21 @@ export async function probeLocalReview(options: LocalDriverOptions & {
     // One after the other, because a question to a program can use the network.
     for (const login of order.filter(spendsLogin)) {
       await ask(kind => kind === login)
-      selected = select(asked)
-      if (selected)
+      selected = select(asked.filter(({ kind }) => kind === login))
+      // The person uses Claude Code. The next login belongs to another company, so only they can choose it.
+      if (selected || (login === 'claude' && claude))
         break
     }
   }
-  if (selected)
-    return { statuses: inOrder(drivers, asked), selection: ok(selected) }
+  if (selected) {
+    const plan = findPlan(selected.id, env, sandboxed)
+    const skipsClaude = requested === 'auto' && order.slice(0, order.indexOf(selected.id)).includes('claude') && spendsLogin(selected.id) && !options.drivers
+    return {
+      statuses: inOrder(drivers, asked),
+      selection: ok(selected),
+      ...(skipsClaude ? { notice: `Pulldemon did not find Claude Code, so ${PROVIDER_LABELS[selected.id]} does the review.${plan ? ` ${plan.destination}` : ''}` } : {}),
+    }
+  }
 
   // Another provider may be ready, and the message can name it.
   await ask(() => true)

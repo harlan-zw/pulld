@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { resolveBuiltinAutomation } from './automations/index.ts'
+import { checkCommandPath } from './machine-program.ts'
 import { buildReadOnlyBwrapCommand, buildSanitizedSubprocessEnv, probeBwrapAvailable, runBoundedProcess } from './process-runner.ts'
 import {
   applyStateBodyMarker,
@@ -1416,12 +1417,14 @@ function spawnIsolatedWorker(
     options.extraReadOnlyBinds ?? [],
   )
 
+  // A script of the person finds the same programs as their check command. Our own programs keep the PATH of the machine.
+  const path = childEnv.PATH === process.env.PATH ? checkCommandPath() : childEnv.PATH
   const child = spawn(
     launched.command,
     launched.args,
     {
       cwd: workspaceDir,
-      env: childEnv,
+      env: { ...childEnv, ...(path === undefined ? {} : { PATH: path }) },
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     },

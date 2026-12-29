@@ -415,7 +415,12 @@ describe('pulld doctor and agy visibility filtering', () => {
       nodeVersion: '24.2.0',
       drivers: [
         stubDriver('claude', true, 'Signed in'),
-        stubDriver('codex', true, 'Signed in'),
+        {
+          id: 'codex',
+          probe: async () => ({ kind: 'codex', id: 'codex', ready: true, detail: 'Signed in', trustTiers: ['trusted'] }),
+          run: async () => err({ _tag: 'Permanent', message: 'not implemented' }),
+          resume: async () => err({ _tag: 'Permanent', message: 'not implemented' }),
+        },
         stubDriver('agy', false, 'Missing'),
         stubDriver('opencode', false, 'Missing'),
       ],
@@ -423,7 +428,13 @@ describe('pulld doctor and agy visibility filtering', () => {
       fetch: async () => new Response(JSON.stringify({ ok: true, connectedWorkers: 1, activeJobs: 0 }), { status: 200 }),
     })
     expect(passing.ok).toBe(true)
-    expect(formatDoctorReport(passing)).toMatch(/codex .*\n +The background service does not use it for reviews/)
+    expect(formatDoctorReport(passing)).toMatch(/codex .*\n +The background service uses it for repairs only, not for reviews\./)
+    // When Codex passes the no-shell self-probe (trustTiers includes 'untrusted'), doctor omits the repairs-only note.
+    const reviewReadyReport = {
+      ...passing,
+      drivers: passing.drivers.map(d => d.kind === 'codex' ? { ...d, trustTiers: ['trusted', 'untrusted'] as Array<'trusted' | 'untrusted'> } : d),
+    }
+    expect(formatDoctorReport(reviewReadyReport)).not.toContain('repairs only')
     expect(passing.checks.every(c => c.status === 'pass')).toBe(true)
     expect(passing.drivers.map(d => d.kind)).toEqual(['claude', 'codex', 'opencode'])
 

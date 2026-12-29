@@ -1,3 +1,5 @@
+import type { PublishedOutput } from './publisher/types.ts'
+
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 export interface JsonObject { [key: string]: JsonValue }
 
@@ -37,7 +39,6 @@ export interface FourAxisClassification {
   }
   architecture: {
     status: ArchitectureStatus
-    invariantsChecked?: string[]
     reason: string
   }
   decisions: {
@@ -71,6 +72,8 @@ export interface TaskFailure {
   outOfTime?: true
   usage?: Usage
   unsafeState?: boolean
+  /** The review that GitHub did not take in full. `output` is set when our comment is out. */
+  review?: { body: string, output?: PublishedOutput }
 }
 
 export type Result<T, E = TaskFailure> = { _tag: 'Ok', value: T } | { _tag: 'Err', error: E }

@@ -1,18 +1,23 @@
-import type { SafeOutputProposal } from '../protocol.ts'
+import type { StoredProblem } from '../core/result.ts'
+import type { ReviewFindingProposal, SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
+import type { OwnThread } from './earlier.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
+import { asksPerson, hasSmallerProblem } from '../core/render.ts'
+import { readProblemMarker, rememberChecks } from '../core/result.ts'
+import { isUncheckedBlocker, settleProblems } from '../core/settle.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { checkCommitRangeBinaryStatus, everyGitHubPullRequestFileHasTextPatch, hasAmbiguousZeroLinePullRequestFile, hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from '../github.ts'
+import { isPartialReview } from '../partial-review.ts'
 import { evaluateMergeRiskFloor, isLockfilePath } from '../presets/merge-risk.ts'
 import { isBlockingFinding, resolvePullRequestValue } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
 import {
   canonicalReview,
-  cleanFindingSummary,
-  extractBlockingSummaries,
   extractFindingFingerprints,
   extractRepairLineage,
+  extractReviewedSha,
   findingFingerprint,
   formatFindingMarker,
   formatOverviewMarker,
@@ -20,14 +25,19 @@ import {
   isFixedThread,
   isListedFollowUpFinding,
   keepEarlierBlocker,
+  legacyReviewHeader,
   normalizeBranchRefName,
+  readFinishedReview,
   renderInlineFindingComment,
-  renderLegacyReviewComment,
   renderResolvedThreadBody,
+  storedProblem,
 } from '../review-format.ts'
 import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
+import { readSkipLine } from '../skip-review.ts'
 import { err, ok } from '../types.ts'
+import { isBotLogin, readRenames, readReviewThreads, recallProblems, THREAD_CLOSED_MARKER } from './earlier.ts'
 import { isAuthorizedExistingPatchPr } from './patch.ts'
+import { renderReviewComment, reportReview } from './review-comment.ts'
 import {
   decorateBody,
   isReviewAuthor,
@@ -37,29 +47,6 @@ import {
 } from './types.ts'
 
 const AI_DISCLOSURE_LINE_REGEX = /^\s*>\s*🤖\s*AI disclosure:/i
-
-const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 100) {
-        nodes {
-          id
-          isResolved
-          comments(first: 1) {
-            nodes {
-              databaseId
-              body
-              author {
-                __typename
-                login
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}`
 
 const RESOLVE_REVIEW_THREAD_MUTATION = `mutation($threadId: ID!) {
   resolveReviewThread(input: { threadId: $threadId }) {
@@ -144,18 +131,6 @@ function deduplicateAiDisclosureLines(body: string): string {
   return kept.join('\n')
 }
 
-function normalizeGraphqlAuthorLogin(author: Record<string, unknown> | null): string | undefined {
-  if (!author || typeof author.login !== 'string')
-    return undefined
-  const trimmed = author.login.trim()
-  if (!trimmed)
-    return undefined
-  const typename = typeof author.__typename === 'string' ? author.__typename.trim() : ''
-  if (typename === 'Bot' && !trimmed.toLowerCase().endsWith('[bot]'))
-    return `${trimmed}[bot]`
-  return trimmed
-}
-
 function normalizeInlinePath(rawPath: string): string {
   let normalized = rawPath.trim().replaceAll('\\', '/')
   while (normalized.startsWith('./'))
@@ -197,9 +172,6 @@ export async function publishPostReview(
         : neutralizedFindings)
     : undefined
   const dismissed = options.dismissedFingerprints
-  const activeScopedFindings = scopedFindings !== undefined && dismissed && dismissed.size > 0
-    ? scopedFindings.filter(finding => !dismissed.has(findingFingerprint(finding)))
-    : scopedFindings
 
   // 1. Find existing bot-owned canonical PR overview comment (never overwrite a human comment).
   let existingOverview: Record<string, unknown> | undefined
@@ -223,24 +195,33 @@ export async function publishPostReview(
       },
     },
   )
-  if (overviewSearch._tag === 'Err')
-    return overviewSearch
 
-  let previousFixedSummaries: string[] | undefined
-  if (activeScopedFindings !== undefined && existingOverview && typeof existingOverview.body === 'string') {
-    const previousBlocking = extractBlockingSummaries(existingOverview.body)
-    if (previousBlocking.length > 0) {
-      const normalizeSummary = (summary: string): string => summary.replaceAll('\u200B', '').toLowerCase()
-      const currentBlocking = new Set(
-        activeScopedFindings
-          .filter(isBlockingFinding)
-          .map(f => normalizeSummary(cleanFindingSummary(f.summary))),
-      )
-      const fixed = previousBlocking.filter(summary => !currentBlocking.has(normalizeSummary(summary)))
-      if (fixed.length > 0)
-        previousFixedSummaries = fixed
-    }
-  }
+  const threads = await readReviewThreads((query, variables) => githubGraphql('review', query, variables, signal), { owner: ctx.owner, name: ctx.name, number: proposal.prNumber })
+  const previous = readFinishedReview(String(existingOverview?.body ?? ''))
+  const { problems: before, threads: ownThreads, lostBlockers } = recallProblems({
+    review: previous,
+    threads,
+    trustOptions,
+    renames: options.renames ?? readRenames(undefined, options.diffText),
+  })
+  // The mark can be dismissed like a finding, so look for it in everything that arrived.
+  const isPartial = Boolean(options.partial) || isPartialReview(proposal.findings)
+  const unread = [...(options.unreadFiles ?? []), ...(options.facts?.alreadyMerged?.files ?? [])]
+  const settle = (before: readonly StoredProblem[], raised: readonly ReviewFindingProposal[]) => settleProblems({
+    before,
+    raised,
+    checks: proposal.priorChecks,
+    ...(options.outdatedReviewer ? { isOutdated: true } : {}),
+    partial: isPartial,
+    dismissed,
+    ...(unread.length > 0 ? { unread } : {}),
+    ...(options.headSha ? { headSha: options.headSha } : {}),
+    reviewedSha: extractReviewedSha(String(existingOverview?.body ?? '')),
+  })
+  const settled = settle(before, scopedFindings ?? [])
+  const closedProblems = settled.closed
+  const openBlockers = settled.open.filter(isBlockingFinding).length
+  const uncheckedBlocker = lostBlockers > 0 || closedProblems.some(isUncheckedBlocker)
 
   const partial = options.partial && options.keepEarlierBlocker
     ? keepEarlierBlocker(options.partial, typeof existingOverview?.body === 'string' ? existingOverview.body : undefined)
@@ -256,6 +237,21 @@ export async function publishPostReview(
     ? options.baseRef.trim()
     : baseBranch
 
+  // With the login of a person, nobody can tell our words from theirs later, so the box promises nothing.
+  const remembers = options.remembers === true && isBotLogin(trustOptions.actorLogin ?? 'github-actions[bot]')
+  const about = options.facts?.about ?? previous?.about
+  const words = options.facts?.words ?? previous?.words
+  const commentOptions = {
+    ...options,
+    remembers,
+    ...(partial ? { partial } : {}),
+    ...(about || words ? { facts: { ...options.facts, ...(about ? { about } : {}), ...(words ? { words } : {}) } } : {}),
+  }
+  // The words come first. The hidden result, the label and the check follow them.
+  const report = reportReview(commentOptions, proposal, { open: settled.open, closed: closedProblems, lostBlockers }, {
+    suggestUpdate: options.outdatedReviewer === true && closedProblems.some(isUncheckedBlocker),
+  })
+
   const structured = scopedFindings !== undefined
     ? canonicalReview({
         repository: options.repository,
@@ -264,13 +260,22 @@ export async function publishPostReview(
         ...(options.headSha ? { headSha: options.headSha } : {}),
         ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
         prNumber: proposal.prNumber,
-        findings: scopedFindings,
+        findings: settled.open,
+        closedProblems,
+        ...(lostBlockers > 0 ? { lostBlockers } : {}),
+        memory: {
+          ...rememberChecks(options.facts?.checks?.state),
+          ...(report.change ? { about: report.change } : {}),
+          ...(report.words ? { words: report.words.slice(0, 500) } : {}),
+          ...(partial ? {} : options.coverage),
+        },
         ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
         ...(proposal.value !== undefined ? { value: proposal.value } : {}),
         ...(proposal.valueSignals !== undefined ? { valueSignals: proposal.valueSignals } : {}),
         ...(proposal.visionFit !== undefined ? { visionFit: proposal.visionFit } : {}),
         ...(proposal.scopeFit !== undefined ? { scopeFit: proposal.scopeFit } : {}),
         ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
+        ...(asksPerson(report) ? { asksPerson: true } : {}),
         ...(proposal.event === 'REQUEST_CHANGES' ? { changesRequested: true } : {}),
         ...(options.scoreBreakdown ? { scoreBreakdown: options.scoreBreakdown } : {}),
         ...(options.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
@@ -284,7 +289,6 @@ export async function publishPostReview(
         ...(options.hideBranding === true ? { hideBranding: true } : {}),
         ...(options.customFooter ? { customFooter: options.customFooter } : {}),
         ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
-        ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
         showControls: options.showControls ?? true,
         ...(dismissed ? { dismissedFingerprints: dismissed } : {}),
         ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
@@ -292,16 +296,20 @@ export async function publishPostReview(
         ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
         ...(partial ? { partial } : {}),
         ...(options.notRead ? { notRead: options.notRead } : {}),
+        ...(options.securityCheckSkipped ? { securityCheckSkipped: true } : {}),
       })
     : undefined
-  const overviewBody = structured?.body ?? renderLegacyReviewComment({
+  const header = structured?.header ?? legacyReviewHeader({
     repository: options.repository,
     ...(options.reviewContext ? { reviewContext: options.reviewContext } : {}),
     ...(options.reviewedBaseSha ? { reviewedBaseSha: options.reviewedBaseSha } : {}),
     ...(options.headSha ? { headSha: options.headSha } : {}),
     ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
     prNumber: proposal.prNumber,
-    event: proposal.event,
+    // A review without a list of findings can still leave an earlier problem open.
+    closedProblems: [...settled.open.map(storedProblem), ...closedProblems],
+    ...(lostBlockers > 0 ? { lostBlockers } : {}),
+    event: openBlockers > 0 ? 'REQUEST_CHANGES' : proposal.event,
     body: neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body', repository: options.repository }),
     comments: proposal.comments.map(comment => ({
       ...comment,
@@ -310,9 +318,11 @@ export async function publishPostReview(
     ...(options.backend ? { backend: options.backend } : {}),
     ...(options.model ? { model: options.model } : {}),
     ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
+    ...(asksPerson(report) ? { asksPerson: true } : {}),
     ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
     ...(partial ? { partial } : {}),
     ...(options.notRead ? { notRead: options.notRead } : {}),
+    ...(options.securityCheckSkipped ? { securityCheckSkipped: true } : {}),
     ...(options.runUrl ? { runUrl: options.runUrl } : {}),
     ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
     ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
@@ -322,6 +332,37 @@ export async function publishPostReview(
     ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
     ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
   })
+  const resolvedRootCommentIds = new Set<number>()
+  const resolvedIds = new Set<string>()
+  for (const rawThread of threads ?? []) {
+    const thread = githubObject(rawThread)
+    const comments = githubObject(thread?.comments)
+    const comment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
+    if (thread?.isResolved !== true)
+      continue
+    if (githubId(comment?.databaseId))
+      resolvedRootCommentIds.add(comment.databaseId)
+    if (typeof comment?.body === 'string')
+      extractFindingFingerprints(comment.body).forEach(id => resolvedIds.add(id))
+  }
+  const isInDiffForInline = (path: string, line: number, side?: 'LEFT' | 'RIGHT'): boolean => {
+    if (addedLines === undefined || side === 'LEFT')
+      return true
+    const fileLines = addedLines.get(normalizeInlinePath(path))
+    return fileLines !== undefined && fileLines.has(line)
+  }
+  // The review check is red while a blocking problem is open, so a person must be able to close each one. A reply in its
+  // thread does that. A line outside the diff gets no thread, and on a fork no reply closes anything, so there it is a box.
+  const closesByReply = options.remembers !== false && isBotLogin(trustOptions.actorLogin ?? 'github-actions[bot]')
+  const threadIds = new Set([...ownThreads.map(({ problem }) => problem.id), ...resolvedIds])
+  const raisedIds = new Set(settled.open.slice(0, settled.raised).map(({ id }) => id))
+  const getsThread = ({ id, path, line, side }: ReviewFindingProposal & { id: string }) => threadIds.has(id)
+    || (raisedIds.has(id) && path !== undefined && line !== undefined && isInDiffForInline(path, line, side))
+  const withoutReply = settled.open.filter(finding => isBlockingFinding(finding) && !(closesByReply && getsThread(finding))).map(({ id }) => id)
+  const { body: overviewBody, title } = renderReviewComment(commentOptions, { ...report, withoutReply }, header)
+  // The caller can still show the review somewhere else.
+  if (overviewSearch._tag === 'Err')
+    return err({ ...overviewSearch.error, review: { body: overviewBody } })
 
   let overviewId = 0
   let overviewUrl: string | undefined
@@ -333,7 +374,7 @@ export async function publishPostReview(
       signal,
     })
     if (updated._tag === 'Err')
-      return updated
+      return err({ ...updated.error, review: { body: overviewBody } })
     const obj = githubObject(updated.value.data)
     overviewId = existingOverview.id
     overviewUrl = typeof obj?.html_url === 'string'
@@ -350,11 +391,22 @@ export async function publishPostReview(
       signal,
     })
     if (created._tag === 'Err')
-      return created
+      return err({ ...created.error, review: { body: overviewBody } })
     const obj = githubObject(created.value.data)
     overviewId = githubId(obj?.id) ? obj.id : 0
     overviewUrl = typeof obj?.html_url === 'string' ? obj.html_url : undefined
   }
+  const output = {
+    type: 'post_review' as const,
+    id: overviewId,
+    title,
+    ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : openBlockers > 0 ? { verdict: 'blocked' as const, blockingCount: openBlockers } : {}),
+    ...(uncheckedBlocker ? { uncheckedBlocker: true as const } : {}),
+    ...(hasSmallerProblem(settled.open) ? { hasSmallerProblem: true as const } : {}),
+    ...(overviewUrl ? { url: overviewUrl } : {}),
+    updated: overviewUpdated,
+  }
+  const failBesideComment = (error: TaskFailure) => err({ ...error, review: { body: overviewBody, output } })
 
   // 2. Post deduplicated inline finding threads with an empty review body (zero duplicate timeline boxes).
   interface CandidateInlineComment {
@@ -366,14 +418,12 @@ export async function publishPostReview(
   }
   const candidates: CandidateInlineComment[] = []
   const seenBatchFingerprints = new Set<string>()
-  const isInDiffForInline = (path: string, line: number, side?: 'LEFT' | 'RIGHT'): boolean => {
-    if (addedLines === undefined || side === 'LEFT')
-      return true
-    const fileLines = addedLines.get(normalizeInlinePath(path))
-    return fileLines !== undefined && fileLines.has(line)
-  }
-  if (activeScopedFindings !== undefined) {
-    for (const finding of activeScopedFindings) {
+  if (scopedFindings !== undefined) {
+    // The rest of the open list comes from earlier reviews, and those have a thread already.
+    for (const finding of settled.open.slice(0, settled.raised)) {
+      // A person closed this one, and the reviewer did not raise it again.
+      if (finding.carried && resolvedIds.has(finding.id))
+        continue
       const shouldThread = isBlockingFinding(finding)
         || (options.inlineFollowUps === true && isListedFollowUpFinding(finding))
       if (!shouldThread)
@@ -382,7 +432,7 @@ export async function publishPostReview(
         continue
       if (!isInDiffForInline(finding.path, finding.line, finding.side))
         continue
-      const fp = findingFingerprint(finding)
+      const fp = finding.id
       if (seenBatchFingerprints.has(fp))
         continue
       seenBatchFingerprints.add(fp)
@@ -419,46 +469,14 @@ export async function publishPostReview(
     }
   }
 
-  const resolvedRootCommentIds = new Set<number>()
-  let reviewThreadNodes: unknown[] | undefined
-  if (candidates.length > 0 || (scopedFindings !== undefined && Boolean(options.headSha))) {
-    const threadsRes = await githubGraphql(
-      'review',
-      PR_REVIEW_THREADS_QUERY,
-      {
-        owner: ctx.owner,
-        name: ctx.name,
-        number: proposal.prNumber,
-      },
-      signal,
-    )
-    if (threadsRes._tag === 'Ok') {
-      const repoObj = githubObject(threadsRes.value?.repository)
-      const prObj = githubObject(repoObj?.pullRequest)
-      const reviewThreadsObj = githubObject(prObj?.reviewThreads)
-      reviewThreadNodes = Array.isArray(reviewThreadsObj?.nodes) ? reviewThreadsObj.nodes : []
-      for (const rawThread of reviewThreadNodes) {
-        const thread = githubObject(rawThread)
-        if (!thread || thread.isResolved !== true)
-          continue
-        const commentsObj = githubObject(thread.comments)
-        const firstComment = Array.isArray(commentsObj?.nodes) ? githubObject(commentsObj.nodes[0]) : null
-        if (firstComment && githubId(firstComment.databaseId))
-          resolvedRootCommentIds.add(firstComment.databaseId)
-      }
-    }
-    // Best-effort GraphQL query errors (e.g. insufficient scope or mocks without /graphql) must never block posting the verdict.
-  }
-
-  const activeFingerprints = new Set(
-    activeScopedFindings
-      ?.filter(finding => isBlockingFinding(finding) || isListedFollowUpFinding(finding))
-      .map(finding => findingFingerprint(finding)),
-  )
   let reviewId: number | undefined
   if (candidates.length > 0) {
     const existingFingerprints = new Set<string>()
-    const existingBotLocations: Array<{ path: string, line: number, fingerprint: string }> = []
+    // Two threads of an older release can carry one id. We know which problem each of them is about.
+    const ownIds = new Map(ownThreads.map(({ comment, problem }) => [comment.id, problem.id]))
+    const existingBotLocations: Array<{ path: string, line: number }> = []
+    // The reviewer told these apart from what it found now, so a finding beside them is another problem.
+    const answered = new Set(proposal.priorChecks?.map(check => check.id))
     const commentsPageRes = await github.paginate(
       'review',
       `${repoPath}/pulls/${proposal.prNumber}/comments?per_page=100`,
@@ -480,29 +498,31 @@ export async function publishPostReview(
             const [fingerprint] = fingerprints
             if (!fingerprint)
               continue
-            for (const fp of fingerprints)
+            const ownId = ownIds.get(item.id)
+            for (const fp of ownId ? [ownId] : fingerprints)
               existingFingerprints.add(fp)
             const activeLine = typeof item.line === 'number' && Number.isSafeInteger(item.line) && item.line > 0
               ? item.line
               : undefined
-            if (typeof item.path === 'string' && item.path.trim().length > 0 && activeLine !== undefined)
-              existingBotLocations.push({ path: normalizeInlinePath(item.path), line: activeLine, fingerprint })
+            if (typeof item.path === 'string' && item.path.trim().length > 0 && activeLine !== undefined && !answered.has(fingerprint))
+              existingBotLocations.push({ path: normalizeInlinePath(item.path), line: activeLine })
           }
         },
       },
     )
     if (commentsPageRes._tag === 'Err')
-      return commentsPageRes
+      return failBesideComment(commentsPageRes.error)
 
-    const toPost: Array<Omit<CandidateInlineComment, 'fingerprint'>> = []
-    for (const { fingerprint, ...comment } of candidates) {
-      if (existingFingerprints.has(fingerprint))
+    const toPost: CandidateInlineComment[] = []
+    const refused: string[] = []
+    const asComment = ({ fingerprint: _fingerprint, ...comment }: CandidateInlineComment) => comment
+    for (const comment of candidates) {
+      if (existingFingerprints.has(comment.fingerprint))
         continue
       const path = normalizeInlinePath(comment.path)
-      const nearby = existingBotLocations.find(existing => existing.path === path && Math.abs(existing.line - comment.line) <= 5)
       // A nearby thread represents this finding even when the reviewer reworded it.
-      if (nearby)
-        activeFingerprints.add(nearby.fingerprint)
+      if (existingBotLocations.some(existing => existing.path === path && Math.abs(existing.line - comment.line) <= 5))
+        refused.push(comment.fingerprint)
       else
         toPost.push(comment)
     }
@@ -514,7 +534,7 @@ export async function publishPostReview(
           ...(options.headSha ? { commit_id: options.headSha } : {}),
           event: 'COMMENT',
           body: '',
-          comments: toPost,
+          comments: toPost.map(asComment),
         },
         signal,
       })
@@ -526,7 +546,10 @@ export async function publishPostReview(
       else if (reviewRes.error.message.includes('HTTP 422')) {
         // One or more lines sit outside the diff hunk. Try posting valid comments one by one
         // and skip out-of-diff items cleanly: every finding is already listed in the canonical overview.
-        if (toPost.length > 1) {
+        if (toPost.length === 1) {
+          refused.push(toPost[0]!.fingerprint)
+        }
+        else {
           for (const single of toPost) {
             const singleRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
               method: 'POST',
@@ -534,7 +557,7 @@ export async function publishPostReview(
                 ...(options.headSha ? { commit_id: options.headSha } : {}),
                 event: 'COMMENT',
                 body: '',
-                comments: [single],
+                comments: [asComment(single)],
               },
               signal,
             })
@@ -544,77 +567,54 @@ export async function publishPostReview(
                 reviewId = obj.id
             }
             else if (!singleRes.error.message.includes('HTTP 422')) {
-              return singleRes
+              return failBesideComment(singleRes.error)
+            }
+            else {
+              refused.push(single.fingerprint)
             }
           }
         }
       }
       else {
-        return reviewRes
+        return failBesideComment(reviewRes.error)
       }
+    }
+    // Our comment is out already, so these get their box with a second edit.
+    const boxed = settled.open.filter(finding => isBlockingFinding(finding) && refused.includes(finding.id) && !withoutReply.includes(finding.id)).map(({ id }) => id)
+    if (boxed.length > 0 && (options.showControls ?? true) && overviewId > 0) {
+      const edited = await github.request('comment', `${repoPath}/issues/comments/${overviewId}`, {
+        method: 'PATCH',
+        body: { body: renderReviewComment(commentOptions, { ...report, withoutReply: [...withoutReply, ...boxed] }, header).body },
+        signal,
+      })
+      if (edited._tag === 'Err')
+        return failBesideComment(edited.error)
     }
   }
 
-  // 3. Best-effort GraphQL auto-resolve of fixed or dismissed bot-owned inline threads.
+  // 3. Best-effort GraphQL auto-resolve of bot-owned inline threads that a check found fixed, or that a person dismissed.
+  // A finding that nobody mentions again keeps its thread open.
   // GitHub's resolveReviewThread mutation requires contents:write in addition to pull_requests:write
   // for GitHub App installation tokens, so try contents_write first and fall back to review once
   // for review-only installations that lack contents:write.
   let resolvedThreads = 0
   // A partial review did not check every earlier finding, so silence proves nothing.
-  if (!options.partial && activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
-    let resolveAccess: 'contents_write' | 'review' = 'contents_write'
-    for (const rawThread of reviewThreadNodes) {
-      const thread = githubObject(rawThread)
-      if (!thread || thread.isResolved === true || typeof thread.id !== 'string' || thread.id.trim().length === 0)
+  if (!partial && options.headSha && threads !== undefined) {
+    const access: ThreadAccess = { use: 'contents_write' }
+    for (const thread of ownThreads) {
+      const fixed = closedProblems.find(({ id }) => id === thread.problem.id)?.state === 'fixed'
+      if (!fixed && !dismissed?.has(thread.problem.id))
         continue
-      const commentsObj = githubObject(thread.comments)
-      const firstComment = Array.isArray(commentsObj?.nodes) ? githubObject(commentsObj.nodes[0]) : null
-      if (!firstComment || typeof firstComment.body !== 'string')
+      // We closed this thread before, so a person opened it again. Their word counts.
+      if (thread.comment.body.includes(THREAD_CLOSED_MARKER))
         continue
-      const authorLogin = normalizeGraphqlAuthorLogin(githubObject(firstComment.author))
-      if (!authorLogin || !isReviewAuthor({ user: { login: authorLogin } }, trustOptions))
-        continue
-      const threadFingerprints = extractFindingFingerprints(firstComment.body)
-      if (threadFingerprints.length === 0 || threadFingerprints.some(fp => activeFingerprints.has(fp)))
-        continue
-
-      if (githubId(firstComment.databaseId) && !isFixedThread(firstComment.body)) {
-        const resolvedBody = renderResolvedThreadBody(firstComment.body, options.headSha, options.repository)
-        if (resolvedBody !== firstComment.body) {
-          const patched = await github.request('review', `${repoPath}/pulls/comments/${firstComment.databaseId}`, {
-            method: 'PATCH',
-            body: { body: resolvedBody },
-            signal,
-          })
-          if (patched._tag === 'Err') {
-            // Best-effort thread body update must never block publishing the review verdict.
-          }
-        }
-      }
-
-      let resolved = await githubGraphql(
-        resolveAccess,
-        RESOLVE_REVIEW_THREAD_MUTATION,
-        { threadId: thread.id },
-        signal,
-      )
-      if (resolved._tag === 'Err' && resolveAccess === 'contents_write') {
-        resolveAccess = 'review'
-        resolved = await githubGraphql(
-          resolveAccess,
-          RESOLVE_REVIEW_THREAD_MUTATION,
-          { threadId: thread.id },
-          signal,
-        )
-      }
-      if (resolved._tag === 'Ok')
+      if (await closeOwnThread(ctx, thread, fixed ? options.headSha : undefined, access, signal))
         resolvedThreads++
-      // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication.
     }
   }
 
   // 4. Submit explicit APPROVE review only when allowApprove is enabled and zero blocking findings or hard rejections remain.
-  const hasBlockingFindings = activeScopedFindings?.some(isBlockingFinding) === true
+  const hasBlockingFindings = openBlockers > 0
   const hasZeroSignals = proposal.value === undefined
     && proposal.valueSignals !== undefined
     && resolvePullRequestValue({ valueSignals: proposal.valueSignals }).rawValue === 0
@@ -623,7 +623,7 @@ export async function publishPostReview(
     || hasZeroSignals
     || proposal.visionFit === 'Misaligned'
     || proposal.scopeFit === 'WrongPremise'
-  if (options.allowApprove === true && !options.partial && !options.notRead && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
+  if (options.allowApprove === true && !options.partial && !asksPerson(report) && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
     const approveRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
       method: 'POST',
       body: {
@@ -634,51 +634,43 @@ export async function publishPostReview(
       signal,
     })
     if (approveRes._tag === 'Err')
-      return approveRes
+      return failBesideComment(approveRes.error)
     const obj = githubObject(approveRes.value.data)
     if (githubId(obj?.id))
       reviewId = obj.id
   }
 
   return ok({
-    type: 'post_review',
-    id: overviewId,
-    ...(structured ? { verdict: structured.verdict, blockingCount: structured.blockingCount } : {}),
-    ...(overviewUrl ? { url: overviewUrl } : {}),
+    ...output,
     ...(reviewId !== undefined ? { reviewId } : {}),
-    updated: overviewUpdated,
     ...(resolvedThreads > 0 ? { resolvedThreads } : {}),
   })
 }
 
-export async function publishReplyReviewComment(
-  ctx: PublisherContext,
-  proposal: Extract<SafeOutputProposal, { type: 'reply_review_comment' }>,
-  signal?: AbortSignal,
-): Promise<Result<PublishedOutput, TaskFailure>> {
-  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment', repository: ctx.options.repository })
-  const body = decorateBody(safeBody, [ctx.marker], ctx.options.identity?.disclosure)
-  const created = await ctx.github.request(
-    'review',
-    `${ctx.repoPath}/pulls/${proposal.prNumber}/comments/${proposal.commentId}/replies`,
-    {
-      method: 'POST',
-      body: { body },
-      signal,
-    },
-  )
-  if (created._tag === 'Err')
-    return created
-  const obj = githubObject(created.value.data)
-  const id = githubId(obj?.id) ? obj.id : 0
-  const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
-  return ok({
-    type: 'reply_review_comment',
-    id,
-    prNumber: proposal.prNumber,
-    commentId: proposal.commentId,
-    ...(url ? { url } : {}),
-  })
+/** Remembers which permission GitHub took, so the next thread does not ask twice. */
+export interface ThreadAccess { use: 'contents_write' | 'review' }
+
+/** Marks one of our threads and closes it. `fixedIn` is the commit on which a check found the problem gone. */
+export async function closeOwnThread(ctx: PublisherContext, { id: threadId, comment }: Pick<OwnThread, 'id' | 'comment'>, fixedIn: string | undefined, access: ThreadAccess, signal?: AbortSignal): Promise<boolean> {
+  // The mark goes first. If only the closing worked, nobody could tell later that a person opened the thread again.
+  const edit = async (body: string): Promise<boolean> => !githubId(comment.id)
+    || (await ctx.github.request('review', `${ctx.repoPath}/pulls/comments/${comment.id}`, { method: 'PATCH', body: { body }, signal }))._tag === 'Ok'
+  const isWorded = fixedIn === undefined || readProblemMarker(comment.body)?.commit !== undefined
+  const words = isWorded ? comment.body : renderResolvedThreadBody(comment.body, fixedIn, ctx.options.repository)
+  const marked = words.includes(THREAD_CLOSED_MARKER) ? words : `${words}\n${THREAD_CLOSED_MARKER}`
+  // GitHub refused to close this one before, so try that before a second edit.
+  if (!isWorded && !await edit(marked))
+    return false
+
+  let resolved = await ctx.githubGraphql(access.use, RESOLVE_REVIEW_THREAD_MUTATION, { threadId }, signal)
+  if (resolved._tag === 'Err' && access.use === 'contents_write') {
+    access.use = 'review'
+    resolved = await ctx.githubGraphql(access.use, RESOLVE_REVIEW_THREAD_MUTATION, { threadId }, signal)
+  }
+  // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication, and neither may an edit.
+  if (resolved._tag === 'Ok' ? isWorded : !isWorded)
+    await edit(resolved._tag === 'Ok' ? marked : words)
+  return resolved._tag === 'Ok'
 }
 
 export async function publishEnableAutoMerge(
@@ -979,6 +971,7 @@ export async function publishUpdatePr(
         mode: 'pr-body',
         repository: options.repository,
         ...(existingClosingRefs.size > 0 ? { allowedClosingRefs: existingClosingRefs } : {}),
+        ...(readSkipLine(currentBody) ? { keepSkipLine: true } : {}),
       })
     : undefined
   if (nextBody !== undefined) {

@@ -31,9 +31,9 @@ export interface WatchCommandOptions {
 }
 
 /** Runs `gh`. The answer of a busy repo is larger than the limit of the other runners, and a stop must end a silent one. */
-export function runProgram(command: string, args: readonly string[], options: OnboardExecOptions & { signal?: AbortSignal } = {}): Promise<OnboardExecResult> {
+export function runProgram(command: string, args: readonly string[], options: OnboardExecOptions & { signal?: AbortSignal, env?: NodeJS.ProcessEnv } = {}): Promise<OnboardExecResult> {
   return new Promise((resolve, reject) => {
-    const child = execFile(command, [...args], { cwd: options.cwd, signal: options.signal, timeout: EXEC_TIMEOUT_MS, maxBuffer: EXEC_MAX_BYTES }, (error, stdout, stderr) => {
+    const child = execFile(command, [...args], { cwd: options.cwd, ...(options.env ? { env: options.env } : {}), signal: options.signal, timeout: EXEC_TIMEOUT_MS, maxBuffer: EXEC_MAX_BYTES }, (error, stdout, stderr) => {
       if (error && typeof error.code !== 'number')
         reject(error)
       else
