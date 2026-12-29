@@ -73,10 +73,10 @@ When someone declined a problem, it is still there. Say that they declined it.
 
 ## 4. Answer
 
-Print this and nothing else. No introduction, no table, no score, no percentage.
+Print this and nothing else. No introduction, no table, no score, no percentage. A problem that is "gone" goes under **Fixed**.
 
 ```md
-**2 still there, 1 cannot tell, 5 gone** · [owner/repo#123](link) at `abc1234`
+**2 still there, 1 cannot tell, 5 fixed** · [owner/repo#123](link) at `abc1234`
 
 **Still there**
 1. `src/login.ts:42` The token is written to the log. Line 42 still passes it to `log()`.
@@ -85,16 +85,16 @@ Print this and nothing else. No introduction, no table, no score, no percentage.
 **Cannot tell**
 3. `src/pay.ts:7` The refund may fail for old cards. That needs a run against the payment service.
 
-**Gone**
+**Fixed**
 - `src/user.ts:12` Crash when the name is empty. Line 14 returns early.
 
 **Next:** stop logging the token in `src/login.ts:42`.
 ```
 
-- Each problem gets one line: where, what goes wrong, and the one fact that decided it. Two short sentences, 30 words at most. For "gone", 20 words at most.
+- Each problem gets one line: where, what goes wrong, and the one fact that decided it. Two short sentences, 30 words at most. Under **Fixed**, 20 words at most.
 - Use the words of the project and plain English. Give line numbers at the newest commit.
 - Put the most harmful first. Add "(optional)" when the reviewer called it a nitpick, or when it is only style.
-- Leave out a heading that has nothing under it, and a count that is zero. When every problem is gone, start with `**Nothing left, 5 gone**`.
+- Leave out a heading that has nothing under it, and a count that is zero. When every problem is gone, start with `**Nothing left, 5 fixed**`.
 - Under the first line, add a line only when one of these is true: no review has read the newest commit, so say how many commits behind the last one is; or the first command says that some work is not pushed or may be missing.
 - **Next** is one action: the fix that matters most, or what to check by hand. If nothing is left, name what still blocks a merge, such as a failing check, a conflict, or a newest commit that nobody reviewed. If the pull request has merged, say so, and suggest a follow-up only for a problem that is left.
 - Do not name reviewers. Do not list extra checks of your own as problems.

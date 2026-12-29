@@ -36,17 +36,17 @@ Each problem gets one of three answers.
 | --- | --- |
 | **Still there** | It can still happen at the newest commit |
 | **Cannot tell** | The code alone does not settle it |
-| **Gone** | The code changed, and the answer names the line that stops the problem |
+| **Fixed** | The code changed, and the answer names the line that stops the problem |
 
-This is a real answer, shortened to two of its five problems, for [unjs/unhead #1146](https://github.com/unjs/unhead/pull/1146) at an earlier commit, `23e965e`.
+This is a real answer, shortened to two of its five problems and with today's headings, for [unjs/unhead #1146](https://github.com/unjs/unhead/pull/1146) at an earlier commit, `23e965e`.
 
-> **4 still there, 1 gone**
+> **4 still there, 1 fixed**
 >
 > **Still there**
 >
 > 1. `patchBoundary.ts:2` A comment that ends with `--!>` is never seen as closed. Every later patch waits, and at the end `wrapStream` skips the patch and the streamed body tags.
 >
-> **Gone**
+> **Fixed**
 >
 > - `patchBoundary.ts:23` A large split script no longer blocks later updates. The size cap is removed, and state is now carried in an 11-character tail.
 
@@ -56,7 +56,7 @@ It is a careful reader, not a test run. It can be wrong. Read the line that it n
 
 We test it on [52 real problems with known answers](../test/fixtures/left/cases.json).
 
-- In 16 of them the problem was still there. It called none of those gone.
+- In 16 of them the problem was still there. It called none of those fixed.
 - In 34 the problem was fixed. It missed 2 of those.
 
 That is a small set. Earlier rules got one wrong, and we made them stricter for that case.

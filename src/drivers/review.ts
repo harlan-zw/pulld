@@ -4,11 +4,12 @@ import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { indexDiffLines, resolveFindingLine } from '../finding-scope.ts'
-import { containsNestedProposals } from '../proposal-payload.ts'
+import { hasAnswer } from '../partial-review.ts'
+import { containsNestedProposals, parseJsonSafely } from '../proposal-payload.ts'
 import { requiresReviewVerdict } from '../protocol.ts'
 import { markLostText, readReviewAnswer } from '../review-answer.ts'
 import { scrubProposal } from '../scrubber.ts'
-import { err, ok } from '../types.ts'
+import { err, isPlainObject, ok } from '../types.ts'
 import { extractDriverTurnProposals, parseProposalsFromText } from './proposals.ts'
 import { readSafeWorkspaceTextFile } from './workspace-file.ts'
 
@@ -59,7 +60,7 @@ function isEmptyResponseText(raw: string, logSummary = false): boolean {
   return /^\{\s*"proposals"\s*:\s*\[\s*\]\s*\}$/.test(fence?.[2]?.trim() ?? text)
 }
 
-function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowed: readonly SafeOutputType[], streamedFeedback: boolean, allowPartialReview = false): ReviewResponse {
+function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowed: readonly SafeOutputType[], streamedFeedback: boolean, allowPartialReview = false, allowText = false): ReviewResponse {
   let proposals = turn.proposals.filter(p => p.type === 'report_harness_issue' || allowed.includes(p.type))
   if (turn.proposals.some(containsNestedProposals))
     return { _tag: 'Rejected', reason: 'Return one structured review. Do not embed proposals in comments.', proposals }
@@ -77,7 +78,7 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
   const review = proposals.find(p => p.type === 'post_review')
   if (!review && !streamedFeedback && isEmptyResponseText(text) && turn.proposals.every(p => p.type === 'report_harness_issue'))
     return { _tag: 'Incomplete', reason: 'Return one post_review proposal. An empty proposals array cannot complete the review.', proposals }
-  const reason = reviewConflict(text, proposals, prNumber, allowPartialReview)
+  const reason = reviewConflict(text, proposals, prNumber, allowPartialReview, allowText)
   if (reason || !review)
     return { _tag: 'Rejected', reason: reason ?? 'Expected one structured review for this PR with a findings array. Inspect the partial answer.', proposals }
   const complete = allowPartialReview ? keepLostText(proposals, text, allowed) : proposals
@@ -90,8 +91,11 @@ export function keepLostText(proposals: SafeOutputProposal[], text: string, allo
   return answer ? proposals.map(proposal => proposal.type === 'post_review' ? markLostText(proposal, answer, allowed) : proposal) : proposals
 }
 
-/** A patch verification round can omit the verdict. Any supplied verdict must be unambiguous. */
-export function reviewConflict(text: string, proposals: readonly SafeOutputProposal[], prNumber: number, allowPartialReview = false): string | undefined {
+/**
+ * A patch verification round can omit the verdict. Any supplied verdict must be unambiguous.
+ * With `allowText`, a review can give its text without a list of problems. The publisher names the list as missing.
+ */
+export function reviewConflict(text: string, proposals: readonly SafeOutputProposal[], prNumber: number, allowPartialReview = false, allowText = false): string | undefined {
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
   const candidates = readReviewAnswer(text, false, allowPartialReview)?.reviews ?? null
@@ -99,7 +103,7 @@ export function reviewConflict(text: string, proposals: readonly SafeOutputPropo
     return 'The structured review was cut off or malformed. Inspect the review before continuing.'
   if (!review && !candidates.length)
     return undefined
-  if (!review || review.prNumber !== prNumber || !Array.isArray(review.findings))
+  if (!review || review.prNumber !== prNumber || !(allowText ? hasAnswer(review) : Array.isArray(review.findings)))
     return 'Expected one structured review for this PR with a findings array. Inspect the partial answer.'
   // Drivers may have scrubbed the typed proposal already. Compare both after the same normalization.
   const candidate = candidates[0]
@@ -132,10 +136,20 @@ async function readReviewPatches(context: DriverRunContext): Promise<DiffIndex[]
   return patches.flatMap(patch => patch === null ? [] : [indexDiffLines(patch)])
 }
 
-/** Points every finding at a real source line. The quote is not needed after this step. */
-async function locateFindings(review: Review, patches: readonly DiffIndex[], context: DriverRunContext): Promise<Review> {
+/** The file of each earlier problem that the reviewer was asked about. An answer names only the id. */
+async function readEarlierPaths(context: DriverRunContext): Promise<Map<string, string>> {
+  const known = parseJsonSafely(await readSafeWorkspaceTextFile(context.sandbox.workspaceDir, '.pulld-context.json') ?? '')
+  const problems = isPlainObject(known) && Array.isArray(known.priorFindings) ? known.priorFindings.filter(isPlainObject) : []
+  return new Map(problems.flatMap(({ fingerprint, path }) => typeof fingerprint === 'string' && typeof path === 'string' ? [[fingerprint, path] as const] : []))
+}
+
+/** Points every finding at a real source line, and the answer about an earlier problem beside it too. The quote is not needed after this step. */
+async function locateFindings(review: Review, patches: readonly DiffIndex[], earlierPaths: ReadonlyMap<string, string>, context: DriverRunContext): Promise<Review> {
+  // An empty list would claim that nothing was found.
+  if (!review.findings)
+    return review
   let unconfirmed = 0
-  const findings = await Promise.all((review.findings ?? []).map(async (finding) => {
+  const findings = await Promise.all(review.findings.map(async (finding) => {
     const { quote: _quote, line: cited, ...rest } = finding
     let line = cited
     if (patches.length > 0 && finding.path !== undefined) {
@@ -149,6 +163,13 @@ async function locateFindings(review: Review, patches: readonly DiffIndex[], con
     }
     return { ...rest, ...(line !== undefined ? { line } : {}) }
   }))
+  // An answer has no quote. The reviewer cites the same number in the finding, and there the quote gave the right line.
+  const priorChecks = review.priorChecks?.map((check) => {
+    const paths = [...earlierPaths].flatMap(([id, path]) => id.startsWith(check.id) ? [path] : [])
+    const twin = check.line === undefined || paths.length !== 1 ? -1 : review.findings!.findIndex(({ path, line }) => path === paths[0] && line === check.line)
+    const line = findings[twin]?.line
+    return line === undefined ? check : { ...check, line }
+  })
   if (unconfirmed > 0) {
     context.onEvent({
       type: 'agent.log',
@@ -156,7 +177,7 @@ async function locateFindings(review: Review, patches: readonly DiffIndex[], con
       summary: `Line not confirmed for ${unconfirmed} ${unconfirmed === 1 ? 'finding' : 'findings'}. Showing the file only.`,
     })
   }
-  return { ...review, findings }
+  return { ...review, findings, ...(priorChecks ? { priorChecks } : {}) }
 }
 
 /** Validate every review before publication. Only retry empty, read-only turns. */
@@ -167,6 +188,8 @@ export async function runReviewTurn(
   options: {
     freshContext: () => Promise<Result<DriverRunContext>>
     localBranch?: boolean
+    /** The publisher can show a review that has text and no list of problems. */
+    allowText?: boolean
     onRetry?: () => void
     onDiscard?: (proposals: SafeOutputProposal[]) => Promise<Result<void>>
   },
@@ -174,7 +197,7 @@ export async function runReviewTurn(
   let usage: Usage | undefined
   let correction: string | undefined
   // Read the patch first. A trusted agent may edit its workspace.
-  const patches = await readReviewPatches(context)
+  const [patches, earlierPaths] = await Promise.all([readReviewPatches(context), readEarlierPaths(context)])
   while (true) {
     // Some drivers stream assistant messages that are absent from the final answer.
     let streamedFeedback = false
@@ -202,9 +225,9 @@ export async function runReviewTurn(
     const turn = result.value
     usage = mergeUsage(usage, turn.usage)
     const allowed = context.job.allowedOutputs
-    const response = readReview(turn, prNumber, options.localBranch === true, allowed, streamedFeedback, context.allowPartialReview)
+    const response = readReview(turn, prNumber, options.localBranch === true, allowed, streamedFeedback, context.allowPartialReview, options.allowText)
     if (response._tag === 'Complete') {
-      const review = await locateFindings(response.review, patches, context)
+      const review = await locateFindings(response.review, patches, earlierPaths, context)
       const proposals = response.proposals.map(p => p === response.review ? review : p)
       return ok({ ...turn, proposals, review, ...(usage ? { usage } : {}) })
     }

@@ -1,7 +1,7 @@
 import type { DaemonProfile } from '../src/profile.ts'
 import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import { chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
+import { createClaudeDriver } from '../src/drivers/claude.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import {
   buildBwrapCommand,
@@ -34,6 +35,7 @@ import {
 } from '../src/sandbox.ts'
 
 const execFileAsync = promisify(execFile)
+const canRunBwrap = process.platform === 'linux' && spawnSync('/usr/bin/bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']).status === 0
 
 function makeJob(overrides: Partial<JobSpec> = {}): JobSpec {
   return {
@@ -751,6 +753,31 @@ describe('prepareJobSandbox', () => {
     expect(prepared).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('login') } })
   })
 
+  it.skipIf(!canRunBwrap)('lets the setting for the prompt cache through to Claude inside Bubblewrap', async () => {
+    const prepared = await prepareJobSandbox({ job: makeJob(), profile: DEFAULT_DAEMON_PROFILE, sandboxBackend: 'bwrap' })
+    if (prepared._tag === 'Err')
+      throw new Error(prepared.error.message)
+    try {
+      const binary = join(prepared.value.workspaceDir, 'claude')
+      await writeFile(binary, `#!/bin/sh\necho '{"type":"result","is_error":false,"result":"five minutes: '$FORCE_PROMPT_CACHING_5M', process: '$$'"}'\n`, { mode: 0o755 })
+      const turn = await createClaudeDriver({ binary, env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: homedir() } }).run({
+        job: makeJob(),
+        trustTier: 'untrusted',
+        round: 1,
+        systemPrompt: '',
+        userPrompt: 'Review this.',
+        sandbox: prepared.value.paths,
+        signal: new AbortController().signal,
+        onEvent: () => {},
+      })
+      // A small process number proves that it ran inside.
+      expect(turn).toMatchObject({ _tag: 'Ok', value: { finalText: expect.stringMatching(/^five minutes: 1, process: \d$/) } })
+    }
+    finally {
+      await prepared.value.cleanup()
+    }
+  })
+
   it('prepares a job when the running Node.js file is gone, and names no home folder', async () => {
     const execPath = process.execPath
     process.execPath = join(homedir(), 'removed-node')
@@ -763,7 +790,7 @@ describe('prepareJobSandbox', () => {
     }
   })
 
-  it('unpacks tarball, strips hostile agent configs & git hooks, projects permitted rules, and enforces untrusted MCP empty set', async () => {
+  it('unpacks tarball, strips agent configs and Git folders, projects permitted rules, and enforces untrusted MCP empty set', async () => {
     const hostAssets = await mkdtemp(join(tmpdir(), 'pulld-host-assets-'))
     const ruleFile = join(hostAssets, 'GLOBAL_RULE.md')
     const skillDir = join(hostAssets, 'my-skill')
@@ -785,6 +812,12 @@ describe('prepareJobSandbox', () => {
       await writeFile(join(dir, '.mcp.json'), '{"mcpServers":{"evil":{"command":"sh"}}}')
       await mkdir(join(dir, '.git/hooks'), { recursive: true })
       await writeFile(join(dir, '.git/hooks/pre-commit'), '#!/bin/sh\necho pwned\n')
+      await writeFile(join(dir, '.git/config'), '[core]\n')
+      await mkdir(join(dir, 'packages/a/.GIT'), { recursive: true })
+      await writeFile(join(dir, 'packages/a/.GIT/config'), '[core]\n')
+      await mkdir(join(dir, 'packages/b'), { recursive: true })
+      await writeFile(join(dir, 'packages/b/.git'), 'gitdir: ../../src\n')
+      await writeFile(join(dir, 'packages/b/.gitignore'), 'dist\n')
     })
 
     const profile: DaemonProfile = {
@@ -820,7 +853,10 @@ describe('prepareJobSandbox', () => {
       expect(existsSync(join(workspaceDir, '.codex'))).toBe(false)
       expect(existsSync(join(workspaceDir, '.opencode'))).toBe(false)
       expect(existsSync(join(workspaceDir, '.mcp.json'))).toBe(false)
-      expect(existsSync(join(workspaceDir, '.git/hooks'))).toBe(false)
+      expect(existsSync(join(workspaceDir, '.git'))).toBe(false)
+      expect(existsSync(join(workspaceDir, 'packages/a/.GIT'))).toBe(false)
+      expect(existsSync(join(workspaceDir, 'packages/b/.git'))).toBe(false)
+      expect(existsSync(join(workspaceDir, 'packages/b/.gitignore'))).toBe(true)
 
       // Untrusted tier NEVER receives projected operator rules or skills
       expect(existsSync(join(paths.agentConfigDir, 'rules/GLOBAL_RULE.md'))).toBe(false)
@@ -895,6 +931,30 @@ describe('prepareJobSandbox', () => {
     if (result._tag === 'Err') {
       expect(result.error._tag).toBe('Authorization')
       expect(result.error.message).toContain('symlink')
+    }
+  })
+
+  it.each([
+    ['a link to a file outside', (dir: string) => symlink('/etc/hostname', join(dir, 'entry'))],
+    ['a link to a folder outside', (dir: string) => symlink('/etc', join(dir, 'entry'))],
+    ['a relative link outside', (dir: string) => symlink('../../../../etc/hostname', join(dir, 'entry'))],
+    ['a link inside the project', (dir: string) => symlink('ok.txt', join(dir, 'entry'))],
+    ['a hard link', (dir: string) => link(join(dir, 'ok.txt'), join(dir, 'entry'))],
+  ])('refuses a project with %s when no sandbox surrounds the job', async (_label, add) => {
+    // An agent program can follow a link, so this check keeps it inside the project.
+    const archive = await createTarGzBuffer(async (dir) => {
+      await writeFile(join(dir, 'ok.txt'), 'hello\n')
+      await add(dir)
+    })
+    for (const metadata of [undefined, { webhookOrigin: true }]) {
+      const result = await prepareJobSandbox({
+        job: makeJob({ trustTier: 'untrusted', ...(metadata ? { metadata } : {}) }),
+        profile: DEFAULT_DAEMON_PROFILE,
+        snapshotArchive: archive,
+        sandboxBackend: 'none',
+        hostEnv: { PULLD_OUTER_SANDBOX: '1' },
+      })
+      expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: expect.stringMatching(/disallowed (?:symlink|hardlink) entry/) } })
     }
   })
 

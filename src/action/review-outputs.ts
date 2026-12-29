@@ -6,9 +6,9 @@ import { REVIEW_CAPACITY_REASONS } from '../review-format.ts'
 const retryableReasons: readonly string[] = [...REVIEW_CAPACITY_REASONS, 'unverified']
 
 export type ReviewReport
-  = | { status: 'reused', sha: string, reason: 'same_head' | 'ignored_changes' | 'same_intent' }
+  = | { status: 'reused', sha: string, reason: 'same_head' | 'ignored_changes' | 'same_change' }
     | { status: 'completed', sha: string, verdict: ReviewVerdict, blockingCount: number }
-    | { status: 'incomplete', sha: string, reason: 'closed' | 'head_changed' | 'base_changed' | 'unverified' | 'partial_review' | ReviewCapacityReason }
+    | { status: 'incomplete', sha: string, reason: 'author_asked' | 'only_docs' | 'closed' | 'head_changed' | 'base_changed' | 'unverified' | 'partial_review' | ReviewCapacityReason }
 
 export function reviewOutputs(result: Result<ActionRunResult>) {
   const value = result._tag === 'Ok' ? result.value : undefined

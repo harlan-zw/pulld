@@ -161,6 +161,27 @@ Only the configured product ID determines the tier. Names and metadata cannot se
 The endpoint receives `{ email, orderId, tier, licenseKey }` with a non-expiring key.
 Honor `Idempotency-Key: pulld-license:<provider>:<orderId>` to prevent duplicate delivery during retries.
 The relay records successful deliveries in `license_deliveries` without storing keys. It acknowledges later duplicates without sending another request.
+It keeps the order number for 90 days, because the payment provider can send the same order again. After that, it deletes the record.
+
+A lost key can be made again at any time, because it depends only on the order. You need the signing key.
+
+1. Look up the order in Stripe or Polar. Check that it was paid and not refunded.
+2. Copy its number. For Stripe, that is the Checkout Session, which starts with `cs_`.
+3. Write `stripe:` or `polar:` before the number. Without it, you get a different key and no warning.
+4. Set `tier` to what the buyer paid for, `pro` or `team`. A wrong tier gives a different key too.
+
+```ts
+import { createHash } from 'node:crypto'
+import { signPulldLicense } from 'pulldemon'
+
+const order = 'stripe:cs_live_...'
+const sub = `order:${createHash('sha256').update(order).digest('hex')}`
+const signed = signPulldLicense({ tier: 'pro', sub, hideBranding: true }, process.env.PULLD_LICENSE_SIGNING_KEY!)
+console.log(signed._tag === 'Ok' ? signed.value : signed.error.message)
+```
+
+The result is the same key as before. It needs no record in the relay. Send it only to the address on the order.
+
 Configuration errors return `503`. Failed Stripe lookups and failed deliveries return `502` so the provider can retry.
 
 ### Send Stripe Pro keys through Cloudflare Email
@@ -177,7 +198,7 @@ It allows only `keys@pulld.dev`. Email delivery stays off unless you select it.
 The relay reserves the order in `license_delivery_attempts` before sending the signed key to the buyer.
 Cloudflare must return a message ID before the relay records acceptance. Check delivery and bounces separately.
 A confirmed rate limit, daily quota or setup delay permits a retry.
-If acceptance is uncertain, the relay keeps the reservation across restarts. Later attempts return `503` without sending.
+If acceptance is uncertain, the relay keeps the reservation for 90 days, also across restarts. Later attempts return `503` without sending.
 Reconcile the order against Cloudflare delivery logs before manual fulfillment. Never assume a missing acknowledgement means delivery failed.
 
 ### Offer a one-time key on pulld.dev

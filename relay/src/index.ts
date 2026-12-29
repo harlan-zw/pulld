@@ -21,7 +21,7 @@ import type {
   ToolRequestFrame,
   TrustTier,
 } from '../../src/protocol.ts'
-import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
+import type { JsonObject, JsonValue, Result, TaskFailure } from '../../src/types.ts'
 import type { FallbackConfig } from './fallback.ts'
 import type { LicenseDeliveryRecord, LicenseWebhookEnvLike } from './license-webhook.ts'
 import type { OidcPolicy, TenantDaemonTokenClaims, VerifiedOidcIdentity } from './oidc.ts'
@@ -41,6 +41,7 @@ import {
   clampToolDescriptorsForTrustTier,
   DAEMON_SUPERSEDED_CLOSE_CODE,
   inferBackendFromModel,
+  LONG_WAIT_MS,
   MAX_SNAPSHOT_BYTES,
   parseClientFrame,
   parseDaemonFrame,
@@ -52,6 +53,7 @@ import {
   resolveJobLane,
   SNAPSHOT_TTL_MS,
 } from '../../src/protocol.ts'
+import { LARGE_DIFF_CHARS } from '../../src/review-diff.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 import { executeFallbackJob, isFallbackEligibleJob, resolveFallbackConfig } from './fallback.ts'
 import { checkoutResponse, createLicenseCheckout } from './license-checkout.ts'
@@ -68,6 +70,7 @@ import {
 } from './oidc.ts'
 import { requestQuota } from './quota.ts'
 import {
+  answerBoxWebhook,
   completeReviewCheckRun,
   dispatchPlane2Workflow,
   handleCheckSuiteCompletedWebhook,
@@ -376,6 +379,12 @@ const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024
 const COMPLETED_JOB_TTL_MS = 24 * 60 * 60 * 1000
 const WEBHOOK_DELIVERY_TTL_MS = 24 * 60 * 60 * 1000
+/** The name of a computer and the number of a GitHub account go this long after their last use. */
+const IDLE_RECORD_TTL_MS = 30 * 24 * 60 * 60 * 1000
+/** An order number stops a second key when the payment provider sends the same order again. It does that for weeks, not months. */
+const ORDER_TTL_MS = 90 * 24 * 60 * 60 * 1000
+/** A request counter names an account. One clean-up a day is enough for it. */
+const COUNTER_TTL_MS = 24 * 60 * 60 * 1000
 const CONCURRENCY_RETRY_DELAY_MS = 1_000
 const DEFAULT_TENANT_RATE_LIMIT_PER_MIN = 60
 const TENANT_RATE_WINDOW_MS = 60_000
@@ -935,7 +944,7 @@ interface SelectBestDaemonLaneContext {
 function selectBestDaemon(
   candidates: readonly DaemonCandidate[],
   activeCounts: ReadonlyMap<string, number>,
-  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'trigger' | 'allowedOutputs' | 'model' | 'metadata'> & { repo?: Pick<JobSpec['repo'], 'owner' | 'name'> },
+  spec: JobSpec,
   laneContext?: SelectBestDaemonLaneContext,
 ): DaemonCandidate | null {
   let selected: DaemonCandidate | null = null
@@ -955,7 +964,8 @@ function selectBestDaemon(
       continue
     if (laneContext) {
       const laneBackoffUntil = laneContext.activeLaneBackoffs.get(`${daemonId}\0${jobLane}`) ?? 0
-      if (laneBackoffUntil > laneContext.now)
+      const jobBackoffUntil = laneContext.activeLaneBackoffs.get(`${daemonId}\0job:${spec.id}`) ?? 0
+      if (Math.max(laneBackoffUntil, jobBackoffUntil) > laneContext.now)
         continue
       const laneLimit = laneLimits?.[jobLane]
       if (laneLimit !== undefined) {
@@ -1251,9 +1261,15 @@ export class BridgeRelay extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS do_identity (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         tenant_owner_id TEXT,
-        pool TEXT NOT NULL
+        pool TEXT NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0
       )
     `)
+    if (!sql.exec<{ name: string }>('PRAGMA table_info(do_identity)').toArray().some(col => col.name === 'updated_at')) {
+      sql.exec('ALTER TABLE do_identity ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0')
+      // The last sign of its computers and jobs says when somebody used this account. Without one, its time starts now.
+      sql.exec('UPDATE do_identity SET updated_at = COALESCE((SELECT MAX(updated_at) FROM (SELECT updated_at FROM daemon_owners UNION ALL SELECT updated_at FROM jobs)), ?)', Date.now())
+    }
     sql.exec(`
       CREATE TABLE IF NOT EXISTS repo_outcomes (
         repo TEXT NOT NULL,
@@ -1302,8 +1318,34 @@ export class BridgeRelay extends DurableObject<Env> {
     this.schemaReady = true
   }
 
-  override async fetch(request: Request): Promise<Response> {
+  /**
+   * Every entry but `alarm` starts here. A part from before the clean-up has no alarm, so its first visit plans one.
+   * `alarm` must not do this. It plans the next alarm at its end, and a second plan could move that one away.
+   */
+  private async wake(): Promise<void> {
+    if (this.schemaReady)
+      return
     this.ensureSchema()
+    const forgetAt = this.nextForgetAt()
+    if (forgetAt !== null)
+      await this.scheduleCleanupAlarm(Math.max(forgetAt, Date.now() + 1_000))
+  }
+
+  /** When the next record of a computer, an account or an order is old enough to go. */
+  private nextForgetAt(): number | null {
+    return this.ctx.storage.sql.exec<MinTsRow>(
+      `SELECT MIN(at) AS min_ts FROM (
+         SELECT updated_at + ${IDLE_RECORD_TTL_MS} AS at FROM daemon_owners
+         UNION ALL SELECT updated_at + ${IDLE_RECORD_TTL_MS} FROM do_identity
+         UNION ALL SELECT delivered_at + ${ORDER_TTL_MS} FROM license_deliveries
+         UNION ALL SELECT started_at * 1000 + ${ORDER_TTL_MS} FROM license_delivery_attempts
+         UNION ALL SELECT reset_at + ${COUNTER_TTL_MS} FROM tenant_rate_limits
+       )`,
+    ).toArray()[0]?.min_ts ?? null
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    await this.wake()
     const url = new URL(request.url)
 
     if (url.pathname === '/internal/quota') {
@@ -1387,7 +1429,7 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    this.ensureSchema()
+    await this.wake()
     const rawText = typeof message === 'string' ? message : textDecoder.decode(message)
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (!attachment) {
@@ -1420,7 +1462,7 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
-    this.ensureSchema()
+    await this.wake()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
       this.clearDaemonBackoff(attachment.daemonId)
@@ -1435,7 +1477,7 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   override async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
-    this.ensureSchema()
+    await this.wake()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
       this.clearDaemonBackoff(attachment.daemonId)
@@ -1539,6 +1581,19 @@ export class BridgeRelay extends DurableObject<Env> {
     let nextR2Snapshot: number | null = null
     if (this.env.SNAPSHOTS)
       nextR2Snapshot = await this.purgeExpiredR2Snapshots(this.env.SNAPSHOTS, now)
+
+    // 2b. Forget who stopped using the relay. A daemon that comes back registers again, and a job records its account again.
+    const idleCutoff = now - IDLE_RECORD_TTL_MS
+    for (const { daemon_id } of this.ctx.storage.sql.exec<DaemonOwnerRow>('SELECT * FROM daemon_owners WHERE updated_at <= ?', idleCutoff).toArray()) {
+      if (this.findDaemonSocket(daemon_id))
+        this.ctx.storage.sql.exec('UPDATE daemon_owners SET updated_at = ? WHERE daemon_id = ?', now, daemon_id)
+      else
+        this.ctx.storage.sql.exec('DELETE FROM daemon_owners WHERE daemon_id = ?', daemon_id)
+    }
+    this.ctx.storage.sql.exec('DELETE FROM do_identity WHERE updated_at <= ?', idleCutoff)
+    this.ctx.storage.sql.exec('DELETE FROM license_deliveries WHERE delivered_at <= ?', now - ORDER_TTL_MS)
+    // This table counts in seconds.
+    this.ctx.storage.sql.exec('DELETE FROM license_delivery_attempts WHERE started_at * 1000 <= ?', now - ORDER_TTL_MS)
 
     // 3. Purge terminal jobs older than 24h and their orphaned events.
     const jobCutoff = now - COMPLETED_JOB_TTL_MS
@@ -1669,6 +1724,9 @@ export class BridgeRelay extends DurableObject<Env> {
       ?.min_ts ?? null
 
     const candidates: number[] = []
+    const nextForget = this.nextForgetAt()
+    if (nextForget !== null)
+      candidates.push(nextForget)
     if (nextSnapshot !== null)
       candidates.push(nextSnapshot)
     if (nextLazySnapshot !== null)
@@ -1702,12 +1760,15 @@ export class BridgeRelay extends DurableObject<Env> {
     }
   }
 
-  private recordDoIdentity(tenantOwnerId: string | null, pool: string): void {
+  private async recordDoIdentity(tenantOwnerId: string | null, pool: string): Promise<void> {
+    const now = Date.now()
     this.ctx.storage.sql.exec(
-      'INSERT OR REPLACE INTO do_identity (id, tenant_owner_id, pool) VALUES (1, ?, ?)',
+      'INSERT OR REPLACE INTO do_identity (id, tenant_owner_id, pool, updated_at) VALUES (1, ?, ?, ?)',
       tenantOwnerId,
       pool,
+      now,
     )
+    await this.scheduleCleanupAlarm(now + IDLE_RECORD_TTL_MS)
   }
 
   private getDoIdentity(): { tenantOwnerId: string | null, pool: string } {
@@ -1854,7 +1915,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     const { githubOwnerId, bucket, limit, windowMs } = bodyRes.value
     if (typeof githubOwnerId === 'string' && /^\d{1,20}$/.test(githubOwnerId))
-      return jsonResponse(this.reserveGitHubRead(githubOwnerId), 200)
+      return this.answerQuota(this.reserveGitHubRead(githubOwnerId))
     if (
       !isNonEmptyString(bucket)
       || typeof limit !== 'number'
@@ -1866,7 +1927,13 @@ export class BridgeRelay extends DurableObject<Env> {
     ) {
       return errorResponse(400, 'invalid_request_error', 'Invalid quota request parameters.')
     }
-    const decision = this.consumeLocalQuota(bucket.trim(), limit, windowMs)
+    return this.answerQuota(this.consumeLocalQuota(bucket.trim(), limit, windowMs))
+  }
+
+  private async answerQuota(decision: { allowed: boolean, retryAfterSec?: number }): Promise<Response> {
+    const forgetAt = this.nextForgetAt()
+    if (forgetAt !== null)
+      await this.scheduleCleanupAlarm(forgetAt)
     return jsonResponse(decision, 200)
   }
 
@@ -2237,7 +2304,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
     if (isMultiTenantMode(this.env) && !tenantOwnerId)
       return errorResponse(403, 'authorization_error', 'Tenant identity is required to upload snapshots.')
-    this.recordDoIdentity(tenantOwnerId, requestPool)
+    await this.recordDoIdentity(tenantOwnerId, requestPool)
     const r2Key = this.r2SnapshotKey(tenantOwnerId, requestPool, snapshotId)
 
     const scopeParam = (request.headers.get('x-pulld-snapshot-scope') ?? requestUrl.searchParams.get('scope') ?? '').trim().toLowerCase()
@@ -2954,7 +3021,7 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     }
     const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
-    this.recordDoIdentity(tenantOwnerId, requestPool)
+    await this.recordDoIdentity(tenantOwnerId, requestPool)
     const callerOwnerRun = auth.value._tag === 'Oidc'
       ? this.oidcOwnerRun(auth.value.identity)
       : (request.headers.get('x-pulld-owner-run')?.trim()
@@ -3178,9 +3245,12 @@ export class BridgeRelay extends DurableObject<Env> {
     let state = (current?.state ?? 'queued') as JobState
 
     const dispatchableDaemons = this.listAuthenticatedDaemons().filter(daemon => !daemon.attachment.draining)
-    const connectedWorkers = dispatchableDaemons.filter(daemon =>
-      daemonMatchesSpecRouting(daemon.attachment, spec),
-    ).length
+    const matchingDaemons = dispatchableDaemons.filter(daemon => daemonMatchesSpecRouting(daemon.attachment, spec))
+    const connectedWorkers = matchingDaemons.length
+    const jobLane = resolveJobLane(spec)
+    const pausedDaemons = matchingDaemons.filter(daemon => daemon.attachment.pausedLanes?.includes(jobLane))
+    // A machine that waits for its plan names the limit. It starts again by itself, so its reason wins over the pause of a person.
+    const pauseReason = pausedDaemons.find(daemon => daemon.attachment.pauseReason)?.attachment.pauseReason
     const incompatibleWorkers = connectedWorkers === 0
       ? dispatchableDaemons.filter(daemon =>
         daemonHasAnyReadyDriver(daemon.attachment.drivers),
@@ -3223,6 +3293,8 @@ export class BridgeRelay extends DurableObject<Env> {
       jobId: spec.id,
       state,
       connectedWorkers,
+      ...(pausedDaemons.length > 0 ? { pausedWorkers: pausedDaemons.length } : {}),
+      ...(pauseReason ? { pauseReason } : {}),
       ...(incompatibleWorkers > 0 ? { incompatibleWorkers } : {}),
       ...(fallbackUsed ? { fallback: true } : {}),
       trustTier: spec.trustTier,
@@ -3491,6 +3563,7 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       this.upsertDaemonOwner(hello.daemonId, hello.instanceId, nextAttachment.draining)
+      await this.scheduleCleanupAlarm(Date.now() + IDLE_RECORD_TTL_MS)
 
       const evictedDuplicate = this.evictDuplicateDaemonSockets(hello.daemonId, ws)
       await this.reconcileReconnectedDaemon(ws, nextAttachment, hello.activeJobIds, hello.activeJobTokens, evictedDuplicate)
@@ -3614,7 +3687,7 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
       case 'DaemonJobRejected': {
-        await this.handleDaemonJobRejected(ws, attachment, frame.jobId, frame.reason, frame.lane)
+        await this.handleDaemonJobRejected(ws, attachment, frame)
         return
       }
       case 'DaemonEvent': {
@@ -3794,9 +3867,7 @@ export class BridgeRelay extends DurableObject<Env> {
   private async handleDaemonJobRejected(
     ws: WebSocket,
     attachment: AuthenticatedDaemonAttachment,
-    jobId: string,
-    reason: 'draining' | 'at_capacity',
-    lane?: ExecutionLane,
+    { jobId, reason, lane, jobOnly }: Extract<DaemonToRelayFrame, { _tag: 'DaemonJobRejected' }>,
   ): Promise<void> {
     const job = this.getJob(jobId)
     if (!job) {
@@ -3827,8 +3898,10 @@ export class BridgeRelay extends DurableObject<Env> {
       this.markDaemonOwnerDraining(attachment.daemonId, attachment.instanceId)
     }
     else {
-      retryAt = Date.now() + CONCURRENCY_RETRY_DELAY_MS
-      if (lane !== undefined)
+      retryAt = Date.now() + (jobOnly ? 10_000 : CONCURRENCY_RETRY_DELAY_MS)
+      if (jobOnly)
+        this.setDaemonLaneBackoff(attachment.daemonId, `job:${jobId}`, retryAt)
+      else if (lane !== undefined)
         this.setDaemonLaneBackoff(attachment.daemonId, lane, retryAt)
       else
         this.setDaemonBackoff(attachment.daemonId, retryAt)
@@ -3975,6 +4048,7 @@ export class BridgeRelay extends DurableObject<Env> {
         fallbackDeadlineAt,
         jobId,
       )
+      this.scheduleBackgroundWork(this.stopStaleReview(job))
       await this.scheduleCleanupAlarm(jobDeadlineAt)
     }
     else if (payload.type === 'job.completed') {
@@ -4322,6 +4396,33 @@ export class BridgeRelay extends DurableObject<Env> {
     return event
   }
 
+  /** Asks GitHub again when a machine takes a GitHub App review that waited. An Action asks for its own review. */
+  private async stopStaleReview(job: JobRow): Promise<void> {
+    if (job.trigger !== 'pr_review' || Date.now() - job.created_at <= LONG_WAIT_MS)
+      return
+    const review = this.ctx.storage.sql
+      .exec<Pick<WebhookJobRow, 'pr_number' | 'head_sha'>>('SELECT pr_number, head_sha FROM webhook_jobs WHERE job_id = ? LIMIT 1', job.id)
+      .toArray()[0]
+    const appAuth = resolveGitHubAppAuth(this.env)
+    if (!appAuth || !review?.pr_number || !review.head_sha)
+      return
+    const live = await verifyLivePullRequestHead({
+      repo: job.repo,
+      prNumber: review.pr_number,
+      expectedHeadSha: review.head_sha,
+      requireOpen: true,
+      appAuth,
+      ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+    })
+    // No answer does not stop the review.
+    if (live._tag === 'Err' || live.value.matches)
+      return
+    if (live.value.state === 'closed')
+      await this.cancelJob(job.id, 'The pull request is closed.')
+    else if (live.value.liveHeadSha)
+      await this.cancelJob(job.id, 'The pull request has changed since. Its newest commit needs its own review.')
+  }
+
   private async cancelJob(jobId: string, reason: string): Promise<JobState | null> {
     const job = this.getJob(jobId)
     if (!job)
@@ -4368,6 +4469,7 @@ export class BridgeRelay extends DurableObject<Env> {
   private async scheduleDaemonDisconnectGrace(daemonId: string, closingWs: WebSocket): Promise<void> {
     if (this.findDaemonSocket(daemonId, closingWs))
       return
+    this.ctx.storage.sql.exec('UPDATE daemon_owners SET updated_at = ? WHERE daemon_id = ?', Date.now(), daemonId)
     const runningCount = this.ctx.storage.sql
       .exec<CountRow>('SELECT COUNT(*) AS count FROM jobs WHERE daemon_id = ? AND state = \'running\'', daemonId)
       .toArray()[0]
@@ -4529,7 +4631,8 @@ export class BridgeRelay extends DurableObject<Env> {
     )
   }
 
-  private setDaemonLaneBackoff(daemonId: string, lane: ExecutionLane, untilAt: number): void {
+  // Job keys share the expiry alarm and storage with lanes but never block another job.
+  private setDaemonLaneBackoff(daemonId: string, lane: ExecutionLane | `job:${string}`, untilAt: number): void {
     this.ctx.storage.sql.exec(
       'INSERT OR REPLACE INTO daemon_lane_backoffs (daemon_id, lane, until_at) VALUES (?, ?, ?)',
       daemonId,
@@ -4645,6 +4748,8 @@ export class BridgeRelay extends DurableObject<Env> {
         daemonId: 'relay-fallback',
         backend: config.provider === 'anthropic' ? 'claude' : 'codex',
         model: config.model,
+        checksEarlier: true,
+        asksEarlier: true,
       },
       'running',
       'relay-fallback',
@@ -4691,6 +4796,7 @@ export class BridgeRelay extends DurableObject<Env> {
         status: 'succeeded',
         message: `Completed via Worker sleep fallback (${result.value.provider}/${result.value.model}).`,
         ...(result.value.usage !== undefined ? { usage: result.value.usage } : {}),
+        ruleFiles: result.value.ruleFiles,
       }
       const doneEvent = this.appendJobEvent(currentRow, completedPayload, 'succeeded', 'relay-fallback')
       this.broadcastToClients(spec.id, { _tag: 'RelayEvent', event: doneEvent })
@@ -4946,6 +5052,9 @@ export class BridgeRelay extends DurableObject<Env> {
       .toArray()
     const proposalsByRound = new Map<number, SafeOutputProposal[]>()
     let latestRound = 0
+    let checksEarlier = false
+    // Only the program that wrote the prompt knows which rules it held.
+    let ruleFiles: string[] | undefined
     for (const eventRow of eventRows) {
       let raw: unknown
       try {
@@ -4955,6 +5064,10 @@ export class BridgeRelay extends DurableObject<Env> {
         continue
       }
       const parsed = parseJobEventPayload(raw)
+      if (parsed._tag === 'Ok' && parsed.value.type === 'job.claimed')
+        checksEarlier = parsed.value.asksEarlier === true
+      if (parsed._tag === 'Ok' && parsed.value.type === 'job.completed')
+        ruleFiles = parsed.value.ruleFiles
       if (parsed._tag === 'Ok' && parsed.value.type === 'job.proposal') {
         const list = proposalsByRound.get(parsed.value.round) ?? []
         list.push(parsed.value.proposal)
@@ -5006,17 +5119,11 @@ export class BridgeRelay extends DurableObject<Env> {
       }
     }
 
-    // Read only names from the pinned overlay. Keep rule contents out of published output.
-    const ruleFiles = this.ctx.storage.sql
-      .exec<{ name: string }>(
-        `SELECT rule.key AS name FROM jobs, json_each(jobs.spec_json, '$.metadata.trustedOverlay') AS rule
-         WHERE jobs.id = ? AND rule.type = 'text'`,
-        row.job_id,
-      )
-      .toArray()
-      .map(rule => rule.name)
+    const job = this.ctx.storage.sql
+      .exec<{ size: number | null, comment_id: number | null }>('SELECT length(json_extract(spec_json, \'$.metadata.prDiff\')) AS size, json_extract(spec_json, \'$.metadata.commentId\') AS comment_id FROM jobs WHERE id = ?', row.job_id)
+      .toArray()[0]
     const record: WebhookJobRecord = {
-      ruleFiles,
+      ...(ruleFiles ? { ruleFiles } : {}),
       jobId: row.job_id,
       repo: row.repo,
       ...(row.pr_number !== null ? { prNumber: row.pr_number } : {}),
@@ -5028,19 +5135,23 @@ export class BridgeRelay extends DurableObject<Env> {
       ...(nestedPolicies !== undefined ? { nestedPolicies } : {}),
       ...(changedFiles !== undefined ? { changedFiles } : {}),
       compareComplete: row.compare_complete !== 0,
+      isLargeChange: (job?.size ?? 0) > LARGE_DIFF_CHARS,
       policyCoverageComplete: row.policy_coverage_complete !== 0,
       ...(row.check_run_id !== null ? { checkRunId: row.check_run_id } : {}),
+      ...(row.job_trigger === 'review_comment' && job?.comment_id ? { replyTo: { commentId: job.comment_id, isTrusted: row.is_fork !== 1 } } : {}),
       isFork: row.is_fork === 1,
       allowedOutputs,
     }
     const autoMergePaused = this.isAutoMergePausedForRepo(row.repo)
 
     let failedReason: string | undefined
+    let review: TaskFailure['review']
     let retryable = false
     try {
       const pubRes = await publishWebhookJobOutputs({
         record,
         proposals,
+        checksEarlier,
         status,
         ...(message !== undefined ? { message } : {}),
         appAuth,
@@ -5054,9 +5165,13 @@ export class BridgeRelay extends DurableObject<Env> {
           'UPDATE webhook_jobs SET published = 1, publish_state = \'published\', next_publish_at = NULL WHERE job_id = ?',
           row.job_id,
         )
+        // The warning can name a person, and a shared relay serves many people.
+        if (pubRes.value.some(item => item.type === 'reply_review_comment' && item.warning))
+          console.warn(`[pulld] Job ${row.job_id}: the reply is out, but its thread or the comment was not updated.`)
         return
       }
       failedReason = pubRes.error.message
+      review = pubRes.error.review
       retryable = pubRes.error._tag !== 'Configuration' && pubRes.error._tag !== 'Authorization'
     }
     catch (error: unknown) {
@@ -5080,12 +5195,14 @@ export class BridgeRelay extends DurableObject<Env> {
       'UPDATE webhook_jobs SET published = 0, publish_state = \'failed\', next_publish_at = NULL WHERE job_id = ?',
       row.job_id,
     )
-    if (row.check_run_id !== null) {
+    // The check has the result already when our comment is out and only something beside it failed.
+    if (row.check_run_id !== null && !review?.output) {
       await completeReviewCheckRun({
         repo: row.repo,
         checkRunId: row.check_run_id,
         conclusion: 'failure',
-        title: '🔴 Review publish failed',
+        title: review ? 'Please read this review below.' : '🔴 Review publish failed',
+        ...(review ? { text: review.body } : {}),
         summary: `Could not publish review outputs after ${attempt} attempt(s). Re-run the check run to retry. (${failedReason ?? 'unknown error'})`,
         appAuth,
         ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
@@ -5106,7 +5223,7 @@ export class BridgeRelay extends DurableObject<Env> {
             .toArray()
           return rows[0]?.tier
         },
-        reserve: async (dedupKey, channel, now) => {
+        reserve: async (dedupKey, channel, nowSec) => {
           const sql = this.ctx.storage.sql
           // Only the HTTPS receiver supports idempotent requests.
           const inserted = sql.exec(
@@ -5116,10 +5233,11 @@ export class BridgeRelay extends DurableObject<Env> {
              RETURNING dedup_key`,
             dedupKey,
             channel,
-            now,
+            nowSec,
           ).toArray()
           if (!inserted.length)
             return false
+          await this.scheduleCleanupAlarm(nowSec * 1000 + ORDER_TTL_MS)
           if (channel === 'Email')
             await this.ctx.storage.sync()
           return true
@@ -5251,7 +5369,8 @@ export class BridgeRelay extends DurableObject<Env> {
     if (!appAuth)
       return errorResponse(503, 'configuration_error', 'GitHub App credentials (PULLD_APP_ID and PULLD_APP_PRIVATE_KEY) are not configured.')
 
-    if (classified._tag === 'InteractiveControl' && classified.plane !== 'plane2') {
+    // Only the boxes that dismiss a remark do something here.
+    if (classified._tag === 'InteractiveControl' && classified.plane !== 'plane2' && !classified.actions.some(({ kind }) => kind === 'dismiss' || kind === 'remember')) {
       this.ctx.storage.sql.exec(
         `INSERT OR REPLACE INTO webhook_deliveries (delivery_id, event_name, repo, state, payload_json, origin, pool, attempts, next_retry_at, received_at, expires_at)
          VALUES (?, ?, ?, 'processed', NULL, NULL, NULL, 1, NULL, ?, ?)`,
@@ -5415,7 +5534,11 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       if (classified._tag === 'InteractiveControl') {
-        markProcessed()
+        const res = await answerBoxWebhook({ event: classified, appAuth, ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}) })
+        if (res._tag === 'Ok')
+          markProcessed()
+        else
+          await markFailure(res.error._tag !== 'Configuration' && res.error._tag !== 'Authorization', res.error.message)
         return
       }
 
@@ -5449,6 +5572,8 @@ export class BridgeRelay extends DurableObject<Env> {
         appAuth,
         autoMergePaused,
         ...(classified._tag === 'ReviewPr' ? { requirePayloadHeadMatch: true } : {}),
+        ...(this.env.PULLD_LICENSE_KEY ? { licenseKey: this.env.PULLD_LICENSE_KEY } : {}),
+        ...(this.env.PULLD_LICENSE_PUBLIC_KEY ? { licensePublicKeyPem: this.env.PULLD_LICENSE_PUBLIC_KEY } : {}),
         ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
       })
       if (prepared._tag === 'Err') {
@@ -5457,10 +5582,21 @@ export class BridgeRelay extends DurableObject<Env> {
       }
       const preparedValue = prepared.value
       if ('_tag' in preparedValue) {
-        const reason = preparedValue._tag === 'OutsideAuthor' ? preparedValue.reason : null
-        if (reason)
+        if (preparedValue._tag === 'OutsideAuthor')
           log('started nothing, because it comes from outside the repository.')
-        markProcessed(reason)
+        markProcessed('reason' in preparedValue ? preparedValue.reason : null)
+        // A review of an older commit would only cost, because nobody sees its result.
+        const older = (preparedValue._tag === 'SkippedByAuthor' || preparedValue._tag === 'OnlyDocs') && classified._tag === 'ReviewPr'
+          ? this.ctx.storage.sql.exec<{ job_id: string }>(
+              `SELECT job_id FROM webhook_jobs
+             WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND delivery_seq < ? AND published = 0`,
+              classified.repo.toLowerCase(),
+              classified.prNumber,
+              options.deliverySeq,
+            ).toArray()
+          : []
+        for (const { job_id } of older)
+          await this.cancelJob(job_id, preparedValue._tag === 'OnlyDocs' ? 'Only documentation changed.' : 'The author asked for no review of the newest commit.')
         return
       }
 

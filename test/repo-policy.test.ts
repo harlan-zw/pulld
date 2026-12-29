@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -10,13 +10,16 @@ import { assessPullRequest } from '../src/presets/scoring.ts'
 import {
   autoMergeEligibilityInstruction,
   defaultRepoPulldConfig,
+  describeUnknownSettings,
   FLEET_NEEDS_YOU_MARKER,
   loadEffectiveRepoPulldConfig,
+  loadEffectiveRepoPulldConfigFromReader,
   loadRepoPulldConfig,
   parseRepoPulldConfigYaml,
   renderFleetNeedsYouDigest,
   resolveZeroTouchDefaults,
 } from '../src/repo-policy.ts'
+import { ok } from '../src/types.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -162,6 +165,47 @@ describe('parseRepoPulldConfigYaml', () => {
     expect(parseRepoPulldConfigYaml('prConformance:\n  forbidVerificationSection: "no"')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('prConformance:\n  conventionalTitle: "yes"')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('prConformance:\n  disclosure: "line1\\nline2"')._tag).toBe('Err')
+  })
+})
+
+describe('settings that no code reads', () => {
+  const unknown = (yaml: string) => {
+    const config = parseRepoPulldConfigYaml(yaml)
+    return config._tag === 'Ok' ? config.value.unknownSettings : config
+  }
+
+  it('are named with their place, and the rest of the file still counts', () => {
+    const config = parseRepoPulldConfigYaml('version: 1\npreset: strict\ngate:\n  skipProseOnly: true\n  directionMode: live\nchecks:\n  - id: ui\nreview:\n  mergeRisk:\n    ignorePath: [a]\n')
+    expect(config).toMatchObject({ _tag: 'Ok', value: { policy: { preset: 'strict' }, skipProseOnly: true, unknownSettings: ['gate.directionMode', 'checks', 'review.mergeRisk.ignorePath'] } })
+  })
+
+  it('cannot break the log', () => {
+    const [name] = unknown(`"a\\n::error::${'x'.repeat(200)}": 1\n`) as string[]
+    expect(name).toMatch(/^a\?\?\?error\?\?x+$/)
+    expect(name!.length).toBeLessThanOrEqual(60)
+  })
+
+  it('are none in our own examples and guides', async () => {
+    expect(unknown('allowSkipReview: false\n')).toBeUndefined()
+    const presets = (await readdir('examples/presets')).map(file => `examples/presets/${file}`)
+    for (const file of ['.pulld.yaml', 'examples/pulld-mdream.yaml', ...presets])
+      expect(unknown(await readFile(file, 'utf8')), file).toBeUndefined()
+    for (const file of ['docs/guides/workflows.md', 'docs/review-a-pull-request.md']) {
+      for (const [, yaml] of (await readFile(file, 'utf8')).matchAll(/```yaml\n((?:preset|gate|mergeRisk|optionalChecks|outsideAuthors):[\s\S]*?)```/g))
+        expect(unknown(yaml!), file).toBeUndefined()
+    }
+  })
+
+  it('say which nested file they are in', async () => {
+    const files: Record<string, string> = { '.pulld.yaml': 'checks: []\n', 'docs/.pulld.yaml': 'gates: {}\n' }
+    const config = await loadEffectiveRepoPulldConfigFromReader(['docs/a.md', 'src/a.ts'], async path => ok(files[path] ?? null))
+    expect(config).toMatchObject({ _tag: 'Ok', value: { unknownSettings: ['checks', 'gates (docs/.pulld.yaml)'] } })
+  })
+
+  it('make one sentence', () => {
+    expect(describeUnknownSettings(undefined)).toBeUndefined()
+    expect(describeUnknownSettings(['checks'])).toBe('Pulldemon does not know this setting in .pulld.yaml, so it does nothing: checks.')
+    expect(describeUnknownSettings(Array.from({ length: 22 }, (_, index) => `a${index}`))).toMatch(/^Pulldemon does not know these settings in \.pulld\.yaml, so they do nothing: a0, .*a19 and 2 more\.$/)
   })
 })
 

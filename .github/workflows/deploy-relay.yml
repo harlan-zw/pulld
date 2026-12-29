@@ -9,10 +9,23 @@ on:
   pull_request:
     paths:
       - 'relay/**'
+      - src/action/plan-limit.ts
+      - src/action/show-ending.ts
       - src/advisory/index.ts
       - src/agent-files.ts
+      - src/core/checks.ts
+      - src/core/closing.ts
+      - src/core/ending.ts
+      - src/core/memory.ts
+      - src/core/render.ts
+      - src/core/reply.ts
+      - src/core/report.ts
       - src/core/result.ts
+      - src/core/settle.ts
+      - src/core/update-checks.ts
+      - src/core/warn.ts
       - src/credential-path.ts
+      - src/drivers/claude-code-review.ts
       - src/finding-scope.ts
       - src/github-auth.ts
       - src/github-commands.ts
@@ -35,18 +48,26 @@ on:
       - src/presets/security.ts
       - src/private-key.ts
       - src/profile.ts
+      - src/project-git.ts
       - src/proposal-payload.ts
       - src/protocol.ts
+      - src/publisher/earlier.ts
+      - src/publisher/follow-check.ts
       - src/publisher/issue.ts
+      - src/publisher/memory.ts
       - src/publisher/patch.ts
+      - src/publisher/reply.ts
+      - src/publisher/review-comment.ts
       - src/publisher/review.ts
       - src/publisher/types.ts
       - src/repo-policy.ts
       - src/review-answer.ts
       - src/review-context.ts
+      - src/review-diff.ts
       - src/review-findings.ts
       - src/review-format.ts
       - src/scrubber.ts
+      - src/skip-review.ts
       - src/trust.ts
       - src/types.ts
       - scripts/promote-public-relay.ts
@@ -55,10 +76,23 @@ on:
     branches: [main]
     paths:
       - 'relay/**'
+      - src/action/plan-limit.ts
+      - src/action/show-ending.ts
       - src/advisory/index.ts
       - src/agent-files.ts
+      - src/core/checks.ts
+      - src/core/closing.ts
+      - src/core/ending.ts
+      - src/core/memory.ts
+      - src/core/render.ts
+      - src/core/reply.ts
+      - src/core/report.ts
       - src/core/result.ts
+      - src/core/settle.ts
+      - src/core/update-checks.ts
+      - src/core/warn.ts
       - src/credential-path.ts
+      - src/drivers/claude-code-review.ts
       - src/finding-scope.ts
       - src/github-auth.ts
       - src/github-commands.ts
@@ -81,18 +115,26 @@ on:
       - src/presets/security.ts
       - src/private-key.ts
       - src/profile.ts
+      - src/project-git.ts
       - src/proposal-payload.ts
       - src/protocol.ts
+      - src/publisher/earlier.ts
+      - src/publisher/follow-check.ts
       - src/publisher/issue.ts
+      - src/publisher/memory.ts
       - src/publisher/patch.ts
+      - src/publisher/reply.ts
+      - src/publisher/review-comment.ts
       - src/publisher/review.ts
       - src/publisher/types.ts
       - src/repo-policy.ts
       - src/review-answer.ts
       - src/review-context.ts
+      - src/review-diff.ts
       - src/review-findings.ts
       - src/review-format.ts
       - src/scrubber.ts
+      - src/skip-review.ts
       - src/trust.ts
       - src/types.ts
       - .github/workflows/deploy-relay.yml

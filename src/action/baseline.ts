@@ -1,5 +1,6 @@
 import type { GitHubRestHelper } from '../github.ts'
 import type { Result, TaskFailure } from '../types.ts'
+import { isOwnCheck } from '../core/checks.ts'
 import { githubObject } from '../github-auth.ts'
 import { err, ok } from '../types.ts'
 
@@ -79,7 +80,7 @@ export function evaluateMainHealthGate(input: MainHealthGateInput): MainHealthGa
 
 /**
  * Zero-LLM check of default branch CI health via GitHub Check Runs API.
- * Ignores Pulld's own review check run so review status never blocks baseline health.
+ * Ignores Pulld's own review check and job so review status never blocks baseline health.
  */
 export async function fetchDefaultBranchHealth(
   github: Pick<GitHubRestHelper, 'request'>,
@@ -113,7 +114,7 @@ export async function fetchDefaultBranchHealth(
     if (!run || typeof run.name !== 'string')
       continue
     const name = run.name.trim()
-    if (!name || /^pulld\s*\//i.test(name))
+    if (!name || /^pulld\s*\//i.test(name) || isOwnCheck(name))
       continue
     const id = typeof run.id === 'number' ? run.id : 0
     const status = typeof run.status === 'string' ? run.status.toLowerCase() : ''

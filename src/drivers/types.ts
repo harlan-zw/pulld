@@ -70,6 +70,8 @@ export interface DriverRunContext {
   signal: AbortSignal
   onEvent: (event: JobEventPayload) => void
   onProcess?: (pid: number) => void
+  /** The model that answers, as the agent names it. We can ask for "opus", and only the agent knows which one that is today. */
+  onModel?: (model: string) => void
   /** Set by a route that reads the mark of a partial review. Others refuse a review that we cannot read in full. */
   allowPartialReview?: boolean
 }
@@ -79,6 +81,8 @@ export interface DriverTurnResult {
   proposals: SafeOutputProposal[]
   finalText: string
   usage?: Usage
+  /** What the reviewer got each time that it opened the patch, with line numbers. Missing when the agent does not show that. */
+  patchReads?: readonly string[]
 }
 
 export interface PriorVerifyFailure {
@@ -98,6 +102,8 @@ export interface VerifyFeedback {
 
 export interface AgentDriver {
   readonly id: ConcreteAgentBackend
+  /** Only one job can use this driver at a time, even across lanes. */
+  readonly exclusive?: true
   probe: (signal?: AbortSignal) => Promise<DaemonDriverStatus>
   run: (ctx: DriverRunContext) => Promise<Result<DriverTurnResult, TaskFailure>>
   /** The provider's own code review, when it has one. It ignores our prompts and returns one `post_review`. */

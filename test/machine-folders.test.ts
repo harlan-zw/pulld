@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -6,20 +6,22 @@ import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { keepMachineFolders } from '../src/machine-folders.ts'
+import { explainOtherBranch, keepMachineFolders } from '../src/machine-folders.ts'
 import { fakeGitHub } from './fixtures/fake-github.ts'
 
 const execFileAsync = promisify(execFile)
 const cliEntry = fileURLToPath(new URL('../src/cli-entry.ts', import.meta.url))
 // Started by its full path, so that nothing else beside it can stand in for a missing program.
 const npxProgram = (process.env.PATH ?? '').split(delimiter).map(folder => join(folder, 'npx')).find(existsSync) ?? 'npx'
+// The workflow that sets up the sandbox must never skip this.
+const canRunBwrap = process.env.PULLD_TEST_SANDBOX_HELP !== undefined || (process.platform === 'linux' && spawnSync('/usr/bin/bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']).status === 0)
 const roots: string[] = []
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
-const answer = (prNumber: number) => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"COMMENT","body":"","comments":[],"findings":[]}]}\n\`\`\``
+const answer = (prNumber: number, body: string) => `\`\`\`pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":${prNumber},"event":"COMMENT","body":"${body}","comments":[],"findings":[]}]}\n\`\`\``
 /** What Claude Code's own review prints: its reviewer reads the patch and gives a list. */
 function claudeReview(problems: object[]) {
   return [
@@ -29,13 +31,18 @@ function claudeReview(problems: object[]) {
     { type: 'result', subtype: 'success', is_error: false, result: JSON.stringify(problems), usage: { input_tokens: 1, output_tokens: 1 } },
   ].map(event => JSON.stringify(event)).join('\n')
 }
-const codexReview = JSON.stringify({ type: 'turn.completed', message: answer(7), usage: { input_tokens: 1, output_tokens: 1 } })
+const codexReview = JSON.stringify({ type: 'turn.completed', message: answer(7, 'SEEN'), usage: { input_tokens: 1, output_tokens: 1 } })
 const pulldemonProgram = `#!/bin/sh\nexec "${process.execPath}" --experimental-strip-types "${cliEntry}" "$@"\n`
 
 async function writeProgram(path: string, text: string) {
   await mkdir(dirname(path), { recursive: true })
   await writeFile(path, text)
   await chmod(path, 0o755)
+}
+
+async function makeRepository(folder: string) {
+  await mkdir(join(folder, '.git'), { recursive: true })
+  await writeFile(join(folder, '.git/HEAD'), 'ref: refs/heads/main\n')
 }
 
 /** Runs a program with a clean environment. */
@@ -207,10 +214,12 @@ describe('a change of another person', () => {
     await writeProgram(join(github.checkout, 'node_modules/.bin/pulldemon'), pulldemonProgram)
     // It checks that it can read the change, and that nothing there can run or change a setting.
     await writeProgram(join(github.root, 'own/codex'), `#!/bin/sh
-case "$*" in "login status") echo "Logged in using an API key"; exit 0;; esac
-[ -f git ] && [ ! -x git ] && [ ! -e node_modules ] && [ ! -e .npmrc ] && echo "own codex beside the change" >> ${log}
+case "$*" in "login status") echo "Logged in using an API key"; exit 0;; --version) echo "codex-cli 0.200.0"; exit 0;; "sandbox "*) exit 0;; esac
+[ -f git ] && [ ! -x git ] && [ ! -e node_modules ] && [ ! -e .npmrc ] && place="beside the change"
+[ -e "${github.root}/checkout" ] && where=machine || where=sandbox
+[ $where = machine ] && echo "own codex $place" >> ${log}
 cat > /dev/null
-cat <<'REVIEW'
+sed "s#SEEN#$where, $place, $(command -v git) $(command -v tar)#" <<'REVIEW'
 ${codexReview}
 REVIEW
 `)
@@ -233,6 +242,17 @@ REVIEW
     expect(await started()).toEqual(['own codex beside the change'])
   })
 
+  it.skipIf(!canRunBwrap)('review --pr uses the programs of the machine around and inside Bubblewrap', async () => {
+    const { github, direct, npx, started } = await pullRequest()
+    for (const name of programs)
+      await writeProgram(join(github.checkout, 'node_modules/.bin', name), `#!/bin/sh\necho "project ${name}" >> ${join(github.root, 'started.log')}\nexit 1\n`)
+    for (const review of [npx, direct]) {
+      const run = await review(['review', '--pr', '7', '--driver', 'codex', '--json'])
+      expect(await started()).toEqual([])
+      expect(JSON.parse(run.stdout)).toMatchObject({ status: 'reviewed', context: 'commit', summary: 'sandbox, beside the change, /usr/bin/git /usr/bin/tar' })
+    }
+  })
+
   it('says how to review it when npx runs on the branch itself', async () => {
     const { github, npx, direct } = await pullRequest()
     expect((await npx(['review', '--driver', 'claude'])).stderr).not.toContain('--global')
@@ -244,6 +264,17 @@ REVIEW
     expect(run.stderr).toContain('npx pulldemon review --pr <number>')
     expect(run.stderr).toContain('npm install --global pulldemon')
     expect((await direct(['review', '--driver', 'claude'])).stderr).not.toContain('--global')
+
+    // A dev dependency starts from the branch too, through npx, pnpm or a package script.
+    const env = { HOME: github.root, PATH: '/usr/bin:/bin', GIT_CONFIG_GLOBAL: join(github.root, 'gitconfig') }
+    const dependency = join(github.checkout, 'node_modules/pulldemon/bin/pulld.mjs')
+    await writeProgram(dependency, '')
+    await mkdir(join(github.checkout, 'packages/web'), { recursive: true })
+    for (const cwd of [github.checkout, join(github.checkout, 'packages/web')])
+      expect(await explainOtherBranch(env, cwd, dependency)).toContain('Some commits on this branch may not be yours')
+    expect(await explainOtherBranch(env, github.checkout, join(github.root, 'lib/node_modules/pulldemon/bin/pulld.mjs'))).toBeUndefined()
+    github.git(github.checkout, 'switch', '-qf', 'main')
+    expect(await explainOtherBranch(env, github.checkout, dependency)).toBeUndefined()
   })
 })
 
@@ -256,7 +287,7 @@ describe('the folders that stay', () => {
     for (const folder of kept.slice(0, -3))
       await mkdir(folder, { recursive: true })
     for (const clone of [join(home, '.nvm'), join(home, '.asdf'), join(root, 'opt/homebrew')])
-      await mkdir(join(clone, '.git'), { recursive: true })
+      await makeRepository(clone)
     const env = { HOME: home, PATH: kept.join(delimiter) }
     expect(keepMachineFolders(env, repo)).toEqual([])
     expect(env.PATH).toBe(kept.join(delimiter))
@@ -264,7 +295,7 @@ describe('the folders that stay', () => {
 
   it('keeps them when the home folder is a repository too', async () => {
     const { home, repo } = await machine()
-    await mkdir(join(home, '.git'))
+    await makeRepository(home)
     const kept = [join(home, '.local/bin'), join(home, '.npm/_npx/0a1b2c/node_modules/.bin'), '/usr/bin']
     for (const folder of kept.slice(0, -1))
       await mkdir(folder, { recursive: true })
@@ -286,7 +317,7 @@ describe('the folders that stay', () => {
     const worktree = join(home, 'code/app.change')
     await git('worktree', 'add', '-q', '-b', 'change', worktree)
     const service = join(home, 'code/other')
-    await mkdir(join(service, '.git'), { recursive: true })
+    await makeRepository(service)
     await mkdir(join(service, 'node_modules/.bin'), { recursive: true })
     await mkdir(join(root, 'xfs-1234'))
     const env = {
@@ -340,6 +371,21 @@ describe('the folders that stay', () => {
       const env = { HOME: home, PATH }
       keepMachineFolders(env, repo)
       expect(env.PATH).toBe('/usr/bin:/bin')
+    }
+  })
+
+  it('does not fail for a folder that this user cannot open', async () => {
+    const { home, repo } = await machine()
+    const closed = join(home, 'closed')
+    await mkdir(join(closed, 'node_modules/.bin'), { recursive: true })
+    await chmod(closed, 0o000)
+    const env = { HOME: home, PATH: [join(closed, 'node_modules/.bin'), '/usr/bin'].join(delimiter) }
+    try {
+      expect(keepMachineFolders(env, repo)).toEqual([])
+      expect(env.PATH).toContain('/usr/bin')
+    }
+    finally {
+      await chmod(closed, 0o755)
     }
   })
 

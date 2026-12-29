@@ -43,8 +43,9 @@ const installSpec = [
             Review a local change
           </h1>
           <p class="text-sm leading-relaxed text-chalk/85">
-            Use Node.js 24+, Linux with Bubblewrap, and a compatible agent provider. Reviews do not work on a Mac yet. The Claude Code plugin does.
-            Sandboxed OpenCode requires a local API key. Codex does too, but from 0.29.0 it can review your own changes with your ChatGPT login on Linux.
+            Use Node.js 24+, Bubblewrap on Linux, and a compatible agent provider. A real Claude login on a real Mac is not tested yet.
+            Your own Claude login reviews your own changes. On Linux, your ChatGPT login does too, with <code>--driver codex</code>.
+            Sandboxed OpenCode requires a local API key.
             From 0.28.1, OpenCode also needs a model: set <code>PULLD_OPENCODE_MODEL</code>, such as <code>openai/gpt-5.5</code>.
             Your provider receives your diff and review context.
             Pulldemon prints results in the terminal by default.

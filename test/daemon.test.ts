@@ -1,6 +1,7 @@
 import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drivers/types.ts'
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
-import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
+import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame, SafeOutputType } from '../src/protocol.ts'
+import type { TaskFailure } from '../src/types.ts'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
@@ -10,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { runCli } from '../src/cli.ts'
 import { requestControl } from '../src/control.ts'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
+import { createCodexDriver } from '../src/drivers/codex.ts'
 import { createRefusals, readRefusal, refuseOpenCode } from '../src/job-refusal.ts'
 import { DEFAULT_DAEMON_PROFILE, definePulldPlugin } from '../src/profile.ts'
 import { err, ok } from '../src/types.ts'
@@ -98,6 +100,75 @@ function makeJob(overrides: Partial<JobSpec> = {}): JobSpec {
 }
 
 describe('startPulldDaemon', () => {
+  it.each(['login', 'key', 'busy fallback'] as const)('reserves Codex capacity before claiming simultaneous reviews with a %s', async (auth) => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-admission-'))
+    const ws = new MockWebSocket('ws://localhost')
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let limited = false
+    const driver = (id: 'codex' | 'claude'): AgentDriver => ({
+      ...(id === 'codex' ? createCodexDriver({ env: auth === 'key' ? { CODEX_API_KEY: 'test' } : {} }) : {}),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      id,
+      probe: async () => ({ kind: id, id, ready: true }),
+      run: async () => {
+        if (id === 'claude' && auth === 'busy fallback') {
+          limited = true
+          return err({ _tag: 'Capacity', message: 'Claude reached its plan limit.', limitConfirmed: true })
+        }
+        await gate
+        return ok({ finalText: '', proposals: [] })
+      },
+    })
+    const handle = startPulldDaemon({
+      controlSocketPath: join(dir, 'control.sock'),
+      relayUrl: 'https://relay.example.com',
+      token: 'test',
+      profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 4, driverOrder: ['codex', 'claude'], lanes: { review: { maxConcurrency: 4 } } },
+      drivers: [driver('codex'), driver('claude')],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    const assign = (id: string, backend: JobSpec['backend']) => ws.receiveFromRelay({
+      _tag: 'JobAssign',
+      job: makeJob({ id, backend, allowedOutputs: ['post_review'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+    })
+    const claimed = () => ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.event.type === 'job.claimed' ? [[f.jobId, f.event.backend]] : [])
+    try {
+      await handle.controlReady
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      assign('first', 'auto')
+      assign('second', 'auto')
+      if (auth === 'busy fallback') {
+        await waitFor(() => limited)
+        release()
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'second' && f.event.type === 'job.completed'))
+        expect(claimed()).toEqual([['first', 'codex'], ['second', 'claude'], ['second', 'codex']])
+        return
+      }
+      assign('pinned', 'codex')
+      await waitFor(() => claimed().length + ws.sentFrames.filter(f => f._tag === 'DaemonJobRejected').length === 3)
+      if (auth === 'login') {
+        expect(claimed()).toEqual([['first', 'codex'], ['second', 'claude']])
+        expect(ws.sentFrames).toContainEqual({ _tag: 'DaemonJobRejected', jobId: 'pinned', reason: 'at_capacity', lane: 'review', jobOnly: true })
+      }
+      else {
+        expect(claimed()).toEqual([['first', 'codex'], ['second', 'codex'], ['pinned', 'codex']])
+      }
+      release()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'first' && f.event.type === 'job.completed'))
+      assign('next', 'codex')
+      await waitFor(() => claimed().some(([id]) => id === 'next'))
+    }
+    finally {
+      release()
+      await handle.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('replays whole review runs across repositories without limiting dispatch', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-budget-'))
     const socket = join(dir, 'control.sock')
@@ -318,6 +389,8 @@ describe('startPulldDaemon', () => {
         daemonId: 'daemon-test-1',
         backend: 'claude',
         model: 'claude-sonnet-4-6',
+        checksEarlier: true,
+        asksEarlier: true,
       })
 
       const firstLog = eventsRound1.find(e => e.type === 'agent.log')
@@ -389,6 +462,7 @@ describe('startPulldDaemon', () => {
           outputTokens: 90,
           costUsd: 0.03,
         },
+        ruleFiles: [],
       })
       expect(handle.activeJobIds()).toEqual([])
       await handle.controlReady
@@ -479,6 +553,59 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it.each([
+    ['waited and is cancelled when a machine takes it', { waited: 60_000, cancel: true, runs: false }],
+    ['waited and nobody cancels', { waited: 60_000, cancel: false, runs: true }],
+    ['did not wait', { waited: 100, cancel: false, runs: true }],
+  ])('starts the agent only for a review somebody still needs (%s)', async (_name, { waited, cancel, runs }) => {
+    const sockets: MockWebSocket[] = []
+    let startedAt: number | undefined
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async () => {
+        startedAt = Date.now()
+        return err({ _tag: 'Permanent', message: 'done' })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'ws://127.0.0.1:8787',
+      token: 'tok',
+      daemonId: 'daemon-late',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-late', metadata: { queuedAt: Date.now() - waited } }) })
+      const sent = (type: string) => ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.event.type === type ? [f.event] : [])
+      await waitFor(() => sent('job.claimed').length > 0)
+      const claimedAt = Date.now()
+      if (cancel) {
+        // GitHub needs a moment to answer.
+        await new Promise(resolve => setTimeout(resolve, 500))
+        ws.receiveFromRelay({ _tag: 'JobCancel', jobId: 'job-late', reason: 'The pull request is closed.' })
+      }
+      await waitFor(() => sent('job.completed').length > 0, 8_000)
+      expect(startedAt !== undefined).toBe(runs)
+      if (cancel)
+        expect(sent('job.completed')).toMatchObject([{ status: 'cancelled', message: 'The pull request is closed.' }])
+      else
+        expect(startedAt! - claimedAt >= 2_000).toBe(waited > 10_000)
+    }
+    finally {
+      await handle.stop()
+    }
+  }, 15_000)
 
   it('enforces plugin.authorizeJob rejection and plugin.filterProposal mutation', async () => {
     const sockets: MockWebSocket[] = []
@@ -712,7 +839,7 @@ describe('startPulldDaemon', () => {
       profileModels: { claude: 'claude-profile-1' },
       env: {},
     })
-    expect(claudeFast).toEqual({ claimedModel: 'claude-haiku-5-5', driverModel: 'claude-haiku-5-5' })
+    expect(claudeFast).toEqual({ claimedModel: 'haiku', driverModel: 'haiku' })
 
     // 4. Multi-provider failover (backend: 'auto') does NOT leak global PULLD_MODEL into fallback codex driver.
     const failoverCodex = await runScenario({
@@ -743,7 +870,24 @@ describe('startPulldDaemon', () => {
       job: makeJob({ id: 'job-model-06', backend: 'claude', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
       env: {},
     })
-    expect(defaultFlagship).toEqual({ claimedModel: 'claude-opus-5-5', driverModel: 'claude-opus-5-5' })
+    expect(defaultFlagship).toEqual({ claimedModel: 'opus', driverModel: 'opus' })
+
+    // We ask for the family, and only the agent knows which model that is today. The comment must name that one.
+    const naming = (...names: string[]): AgentDriver => ({
+      ...makeDriver('claude'),
+      run: async (ctx) => {
+        names.forEach(name => ctx.onModel?.(name))
+        return ok({ finalText: '', proposals: [] })
+      },
+    })
+    const claims = async (id: string, driver: AgentDriver) => {
+      const at = sockets.length
+      await runScenario({ job: makeJob({ id, backend: 'claude', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }), drivers: [driver], env: {} })
+      return sockets[at]!.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.event.type === 'job.claimed' ? [f.event.model] : [])
+    }
+    expect(await claims('job-model-named-01', naming('claude-opus-5-6', 'claude-opus-5-6'))).toEqual(['opus', 'claude-opus-5-6'])
+    // A name that the relay would refuse stays out, because that would cost the job its event.
+    expect(await claims('job-model-named-02', naming('', 'x'.repeat(129)))).toEqual(['opus'])
 
     const invalidEnvTier = await runScenario({
       job: makeJob({ id: 'job-model-07', backend: 'claude', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
@@ -766,7 +910,7 @@ describe('startPulldDaemon', () => {
     expect(httpReview).toEqual({ claimedModel: 'local-review-model', driverModel: 'local-review-model' })
   })
 
-  it('strips sandbox workspace and root temp path prefixes from agent.log summaries before emitting over relay', async () => {
+  it('strips sandbox paths and the login of a proxy from agent.log summaries before emitting over relay', async () => {
     expect(stripSandboxPathsFromSummary(
       'Read: /tmp/pulld-job-QlTxWk/workspace/src/action.ts',
       '/tmp/pulld-job-QlTxWk/workspace',
@@ -795,6 +939,11 @@ describe('startPulldDaemon', () => {
           stream: 'tool',
           summary: `Glob: ${ctx.sandbox.workspaceDir}`,
         })
+        ctx.onEvent({
+          type: 'agent.log',
+          stream: 'text',
+          summary: 'The proxy is http://ana:p%40ss@proxy.local:3128, so ana:p@ss works. A password is needed.',
+        })
         return ok({ finalText: '', proposals: [] })
       },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
@@ -804,6 +953,7 @@ describe('startPulldDaemon', () => {
       relayUrl: 'http://localhost:8787',
       token: 'tok',
       daemonId: 'daemon-strip-paths',
+      env: { ...process.env, HTTPS_PROXY: 'http://ana:p%40ss@proxy.local:3128' },
       profile: DEFAULT_DAEMON_PROFILE,
       drivers: [driver],
       createWebSocket: (url) => {
@@ -838,6 +988,7 @@ describe('startPulldDaemon', () => {
       expect(logSummaries).toEqual([
         'Read: src/action.ts',
         'Glob: .',
+        'The proxy is http://[REDACTED_PRIVATE]@proxy.local:3128, so [REDACTED_PRIVATE] works. A password is needed.',
       ])
     }
     finally {
@@ -939,6 +1090,7 @@ describe('startPulldDaemon', () => {
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
       expect(prompt).toContain('--- REVIEW.md ---\nNever use ghp_***. See @ /srv/notes.txt and @types/node.')
+      expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : []).at(-1)).toMatchObject({ status: 'succeeded', ruleFiles: ['REVIEW.md'] })
     }
     finally {
       await handle.stop()
@@ -1321,7 +1473,7 @@ describe('startPulldDaemon', () => {
       expect(claudeRun).toHaveBeenCalledTimes(1)
       expect(httpRun).toHaveBeenCalledTimes(1)
       expect(httpSawDirtyFile).toBe(false)
-      expect(claudeModels).toEqual(['claude-opus-5-5'])
+      expect(claudeModels).toEqual(['opus'])
       expect(httpModels).toEqual([undefined])
 
       const job1Events = eventsFor('job-failover-01')
@@ -1331,8 +1483,8 @@ describe('startPulldDaemon', () => {
         summary: 'Provider claude reached its usage limit; failing over to http.',
       })
       expect(job1Events.filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'http' },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'opus', checksEarlier: true, asksEarlier: true },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'http', checksEarlier: true, asksEarlier: true },
       ])
       expect(job1Events).toContainEqual({
         type: 'job.proposal',
@@ -1343,6 +1495,7 @@ describe('startPulldDaemon', () => {
         type: 'job.completed',
         status: 'succeeded',
         usage: { inputTokens: 130, outputTokens: 60, costUsd: 0 },
+        ruleFiles: [],
       })
 
       // 2. Subsequent auto job within the cooldown window routes directly to http without re-hitting claude.
@@ -1361,7 +1514,7 @@ describe('startPulldDaemon', () => {
       expect(claudeRun).toHaveBeenCalledTimes(1)
       expect(httpRun).toHaveBeenCalledTimes(2)
       expect(eventsFor('job-failover-02').filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'http' },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'http', checksEarlier: true, asksEarlier: true },
       ])
 
       expect(await requestControl({ path: socketPath, command: 'status', args: { reviewBudget: 1 } })).toMatchObject({
@@ -1426,7 +1579,7 @@ describe('startPulldDaemon', () => {
       expect(laneFrames.at(-1)).toEqual({
         _tag: 'DaemonLanes',
         pausedLanes: ['review', 'patch'],
-        pauseReason: 'All ready providers reached their usage limit.',
+        pauseReason: expect.stringMatching(/^All ready providers reached their usage limit\. The plan limit resets at \S+Z\.$/),
       })
       expect(existsSync(join(stateDir, 'paused-lanes.json'))).toBe(true)
 
@@ -1448,7 +1601,7 @@ describe('startPulldDaemon', () => {
       expect(eventsFor('job-all-cooled-paused').at(-1)).toMatchObject({
         type: 'job.completed',
         status: 'cancelled',
-        message: '[pulld:deferred:paused] Lane "patch" is paused on this daemon.',
+        message: expect.stringMatching(/^\[pulld:deferred:plan_limit\] The plan limit resets at \d{4}-\d\d-\d\dT[\d:.]+Z\.$/),
       })
 
       // 5. Cooldown expiry does not auto-resume: lanes stay paused until explicit resume.
@@ -1488,7 +1641,7 @@ describe('startPulldDaemon', () => {
 
       expect(claudeRun).toHaveBeenCalledTimes(3)
       expect(eventsFor('job-after-resume').filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'opus', checksEarlier: true, asksEarlier: true },
       ])
 
       // 6. Explicit provider-specific job.model with backend='auto' neither fails over nor gets cooldown-rerouted.
@@ -1528,11 +1681,87 @@ describe('startPulldDaemon', () => {
       expect(claudeRun).toHaveBeenCalledTimes(5)
       expect(httpRun).toHaveBeenCalledTimes(3)
       expect(eventsFor('job-explicit-model-ignores-cooldown').filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5', checksEarlier: true, asksEarlier: true },
       ])
     }
     finally {
       await handle.stop()
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('starts both lanes again after a plan limit, but never the lane that a person paused', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'pulld-lanes-resume-'))
+    const controlSocketPath = join(stateDir, 'control.sock')
+    let currentTime = Date.UTC(2026, 11, 24, 10, 0)
+    const retryAt = new Date(currentTime + 60 * 60_000).toISOString()
+    let isLimited = true
+    const sockets: MockWebSocket[] = []
+    const run = vi.fn(async () => isLimited
+      ? err<TaskFailure>({ _tag: 'Capacity', message: 'Claude reached its usage limit.', limitConfirmed: true, retryAt })
+      : ok({ finalText: 'Done', proposals: [{ type: 'comment' as const, target: 'pr' as const, number: 7, body: 'Done' }] }))
+    const start = () => startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-lanes-resume',
+      now: () => currentTime,
+      pauseCheckMs: 5,
+      env: {},
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude'] },
+      stateDir,
+      controlSocketPath,
+      drivers: [{ id: 'claude', probe: async () => ({ kind: 'claude', id: 'claude', ready: true }), run, resume: async () => err({ _tag: 'Permanent', message: 'unused' }) }],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    const connect = async () => {
+      const handle = start()
+      await handle.controlReady
+      const ws = sockets.at(-1)!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(frame => frame._tag === 'DaemonHello'))
+      const lastPaused = () => ws.sentFrames.flatMap(frame => (frame._tag === 'DaemonHello' || frame._tag === 'DaemonLanes') && frame.pausedLanes ? [frame.pausedLanes] : []).at(-1)
+      const doJob = async (id: string) => {
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id, trigger: 'pr_review', backend: 'auto', allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+        const events = () => ws.sentFrames.flatMap(frame => frame._tag === 'DaemonEvent' && frame.jobId === id && frame.event.type === 'job.completed' ? [frame.event.status] : [])
+        await waitFor(() => events().length > 0)
+        return events()[0]
+      }
+      return { handle, lastPaused, doJob }
+    }
+    const status = async () => {
+      const answer = await requestControl({ path: controlSocketPath, command: 'status', args: {} })
+      return answer?._tag === 'Ok' ? (answer.value as { lanes: Record<string, unknown> }).lanes : undefined
+    }
+
+    let daemon = await connect()
+    try {
+      expect((await requestControl({ path: controlSocketPath, command: 'pause', args: { lane: 'patch' } }))?._tag).toBe('Ok')
+      expect(await daemon.doJob('job-limited')).toBe('failed')
+      expect(daemon.lastPaused()).toEqual(['review', 'patch'])
+      expect(await status()).toMatchObject({ review: { paused: true, pause: { by: 'limit', hasReset: true } }, patch: { paused: true, pause: { by: 'person' } } })
+
+      // The pause and its end survive a restart.
+      await daemon.handle.stop('restart')
+      daemon = await connect()
+      expect(daemon.lastPaused()).toEqual(['review', 'patch'])
+
+      isLimited = false
+      currentTime += 60 * 60_000 + 5 * 60_000
+      await waitFor(() => daemon.lastPaused()?.join() === 'patch')
+      expect(await daemon.doJob('job-after-reset')).toBe('succeeded')
+      expect(run).toHaveBeenCalledTimes(2)
+
+      currentTime += 100 * 60 * 60_000
+      await new Promise(resolve => setTimeout(resolve, 30))
+      expect(daemon.lastPaused()).toEqual(['patch'])
+      expect(await status()).toMatchObject({ review: { paused: false }, patch: { paused: true, pause: { by: 'person' } } })
+    }
+    finally {
+      await daemon.handle.stop('done')
       await rm(stateDir, { recursive: true, force: true })
     }
   })
@@ -1605,7 +1834,8 @@ describe('startPulldDaemon', () => {
       expect(claudeRun).toHaveBeenCalledTimes(1)
       expect(existsSync(join(stateDir, 'paused-lanes.json'))).toBe(true)
       const persisted = JSON.parse(await readFile(join(stateDir, 'paused-lanes.json'), 'utf8')) as Record<string, unknown>
-      expect(persisted).toEqual({
+      // An older version reads these two.
+      expect(persisted).toMatchObject({
         paused: ['review', 'patch'],
         reason: 'All ready providers reached their usage limit.',
       })
@@ -1637,7 +1867,7 @@ describe('startPulldDaemon', () => {
       expect(eventsFor(ws2, 'job-still-paused-after-restart').at(-1)).toMatchObject({
         type: 'job.completed',
         status: 'cancelled',
-        message: '[pulld:deferred:paused] Lane "patch" is paused on this daemon.',
+        message: '[pulld:deferred:plan_limit] The plan reached its limit.',
       })
 
       const resumed = await requestControl({ path: socketPath, command: 'resume', args: { lane: 'all' } })
@@ -1810,8 +2040,8 @@ describe('startPulldDaemon', () => {
         summary: 'Provider codex refused request (content policy); failing over to claude.',
       })
       expect(job1Events.filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex' },
-        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'claude', model: 'claude-opus-5-5' },
+        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex', checksEarlier: true, asksEarlier: true },
+        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'claude', model: 'opus', checksEarlier: true, asksEarlier: true },
       ])
       expect(job1Events).toContainEqual({
         type: 'job.proposal',
@@ -1839,7 +2069,7 @@ describe('startPulldDaemon', () => {
       expect(codexRun).toHaveBeenCalledTimes(2)
       expect(claudeRun).toHaveBeenCalledTimes(1)
       expect(eventsFor('job-policy-02').filter(e => e.type === 'job.claimed')).toEqual([
-        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex' },
+        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex', checksEarlier: true, asksEarlier: true },
       ])
       expect(eventsFor('job-policy-02').at(-1)).toMatchObject({
         type: 'job.completed',
@@ -2376,6 +2606,55 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it.each<[string, SafeOutputType[], boolean, boolean]>([
+    ['only writes a review', ['post_review', 'enable_auto_merge'], false, false],
+    ['can also write the description', ['post_review', 'update_pr'], false, true],
+    ['has skills of its own lane', ['post_review'], true, true],
+  ])('names the skills of the operator in a review that %s', async (_name, allowedOutputs, ownSkills, isNamed) => {
+    const hostAssets = await mkdtemp(join(tmpdir(), 'pulld-review-skills-'))
+    const ruleFile = join(hostAssets, 'WRITING.md')
+    const skillDir = join(hostAssets, 'pull-request-summary')
+    await mkdir(skillDir)
+    await writeFile(ruleFile, 'Use plain words.\n')
+    await writeFile(join(skillDir, 'SKILL.md'), '---\nname: pull-request-summary\ndescription: Drafts a description.\n---\n')
+    let systemPrompt = ''
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx) => {
+        systemPrompt = ctx.systemPrompt
+        return err({ _tag: 'Permanent', message: 'done' })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const sockets: MockWebSocket[] = []
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-review-skills',
+      profile: { ...DEFAULT_DAEMON_PROFILE, globalRules: [ruleFile], ...(ownSkills ? { lanes: { review: { skills: [skillDir] } } } : { skills: [skillDir] }) },
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-review-skills', allowedOutputs }) })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(systemPrompt).toContain('Use plain words.')
+      expect(systemPrompt.includes('## Operator Skills')).toBe(isNamed)
+    }
+    finally {
+      await handle.stop()
+      await rm(hostAssets, { recursive: true, force: true })
+    }
+  })
+
   it('forwards report_harness_issue proposals even when not explicitly listed in job.allowedOutputs', async () => {
     const sockets: MockWebSocket[] = []
     const driver: AgentDriver = {
@@ -2574,7 +2853,7 @@ describe('startPulldDaemon', () => {
       },
       drivers: (['codex', 'claude'] as const).map(id => ({
         id,
-        probe: async () => ({ kind: id, id, ready: true }),
+        probe: async () => ({ kind: id, id, ready: true, ...(id === 'codex' ? { trustTiers: ['trusted'] as Array<'trusted' | 'untrusted'> } : {}) }),
         run: ctx => run({ ...ctx, model: id }),
         resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
       })),
@@ -2640,10 +2919,11 @@ describe('startPulldDaemon', () => {
       expect(readRefusal(text, job), text).toBeUndefined()
   })
 
-  it.each([
-    [['codex'], -1],
-    [['codex', 'claude'], undefined],
-  ] as const)('lets another daemon take the reviews when only %s is ready', async (ids, priority) => {
+  it.each<Array<{ id: 'codex' | 'claude', trustTiers?: Array<'trusted' | 'untrusted'> }> extends infer E ? [E, number | undefined] : never>([
+    [[{ id: 'codex', trustTiers: ['trusted'] }], -1],
+    [[{ id: 'codex', trustTiers: ['trusted', 'untrusted'] }], undefined],
+    [[{ id: 'codex', trustTiers: ['trusted'] }, { id: 'claude' }], undefined],
+  ])('lets another daemon take the reviews when only trusted-only drivers are ready (%#)', async (entries, priority) => {
     const ws = new MockWebSocket('ws://localhost')
     const lines: string[] = []
     const handle = startPulldDaemon({
@@ -2651,9 +2931,9 @@ describe('startPulldDaemon', () => {
       token: 'tok',
       daemonId: 'daemon-pool',
       profile: DEFAULT_DAEMON_PROFILE,
-      drivers: ids.map(id => ({
+      drivers: entries.map(({ id, trustTiers }) => ({
         id,
-        probe: async () => ({ kind: id, id, ready: true }),
+        probe: async () => ({ kind: id, id, ready: true, ...(trustTiers ? { trustTiers } : {}) }),
         run: async () => err({ _tag: 'Permanent', message: 'unused' }),
         resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
       })),
@@ -2663,7 +2943,7 @@ describe('startPulldDaemon', () => {
     try {
       ws.open()
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
-      expect(ws.sentFrames.find(f => f._tag === 'DaemonHello')).toMatchObject(priority === undefined ? { drivers: [{}, {}] } : { priority })
+      expect(ws.sentFrames.find(f => f._tag === 'DaemonHello')).toMatchObject(priority === undefined ? { drivers: entries.map(() => ({})) } : { priority })
       expect(ws.sentFrames.some(f => f._tag === 'DaemonHello' && f.priority !== undefined)).toBe(priority !== undefined)
       expect(lines.some(line => line.includes('Reviews need Claude Code'))).toBe(priority !== undefined)
     }
@@ -2673,10 +2953,10 @@ describe('startPulldDaemon', () => {
   })
 
   it.each([
-    ['codex', undefined, 'always has a shell'],
-    ['codex', '1', 'always has a shell'],
-    ['agy', '1', 'PULLD_OUTER_SANDBOX'],
-  ] as const)('routes untrusted auto jobs away from %s with PULLD_OUTER_SANDBOX=%s and fails fast when a job names it', async (blocked, outerSandbox, reason) => {
+    ['codex', undefined, undefined, ['trusted'] as Array<'trusted' | 'untrusted'>, 'gpt-6.2-sol', 'could not run without a shell'],
+    ['codex', '1', 'docker' as const, undefined, 'gpt-6.2-sol', 'could not run without a shell'],
+    ['agy', '1', undefined, undefined, 'gemini-2.5-pro', 'PULLD_OUTER_SANDBOX'],
+  ] as const)('routes untrusted auto jobs away from %s (outer=%s, sandbox=%s) and fails fast when a job names it', async (blocked, outerSandbox, sandboxBackend, probedTiers, pinnedModel, reason) => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-routes-'))
     const socket = join(dir, 'control.sock')
     const sockets: MockWebSocket[] = []
@@ -2684,7 +2964,7 @@ describe('startPulldDaemon', () => {
 
     const makeMockDriver = (id: 'codex' | 'agy' | 'claude'): AgentDriver => ({
       id,
-      probe: async () => ({ kind: id, id, ready: true }),
+      probe: async () => ({ kind: id, id, ready: true, ...(id === blocked && probedTiers ? { trustTiers: probedTiers } : {}) }),
       run: async (ctx) => {
         ranDrivers.push({ jobId: ctx.job.id, driver: id })
         return ok({
@@ -2701,6 +2981,7 @@ describe('startPulldDaemon', () => {
       daemonId: 'daemon-outer-sandbox',
       profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: [blocked, 'claude'], concurrency: 4 },
       drivers: [makeMockDriver(blocked), makeMockDriver('claude')],
+      ...(sandboxBackend ? { sandboxBackend, dockerImage: 'pulld-test:latest', stateDir: dir } : {}),
       controlSocketPath: socket,
       env: { ...process.env, PULLD_OUTER_SANDBOX: outerSandbox },
       createWebSocket: (url) => {
@@ -2752,13 +3033,13 @@ describe('startPulldDaemon', () => {
         }),
       })
 
-      // 4. Auto job with a pinned Codex model on untrusted tier fails fast instead of sending a Codex model to claude.
+      // 4. Auto job with a pinned model for the blocked provider on untrusted tier fails fast instead of sending it to claude.
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
           id: 'job-outer-untrusted-pinned',
           backend: 'auto',
-          model: 'gpt-6.2-sol',
+          model: pinnedModel,
           trustTier: 'untrusted',
           allowedOutputs: ['comment'],
           limits: { timeoutSec: 30, maxVerifyRounds: 0 },
@@ -2796,7 +3077,74 @@ describe('startPulldDaemon', () => {
         f => f._tag === 'DaemonEvent' && f.jobId === 'job-outer-untrusted-pinned' && f.event.type === 'job.completed',
       )
       expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.status : undefined).toBe('failed')
-      expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.message : '').toContain('gpt-6.2-sol')
+      expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.message : '').toContain(pinnedModel)
+    }
+    finally {
+      await handle.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('routes PR reviews to codex first under PULLD_OUTER_SANDBOX=1 when codex probes with untrusted trustTier', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-codex-first-'))
+    const socket = join(dir, 'control.sock')
+    const sockets: MockWebSocket[] = []
+    const ran: Array<{ jobId: string, driver: string, trustTier: string }> = []
+
+    const makeMock = (id: 'codex' | 'claude'): AgentDriver => ({
+      id,
+      probe: async () => ({
+        kind: id,
+        id,
+        ready: true,
+        ...(id === 'codex' ? { trustTiers: ['trusted', 'untrusted'] as Array<'trusted' | 'untrusted'> } : {}),
+      }),
+      run: async (ctx) => {
+        ran.push({ jobId: ctx.job.id, driver: id, trustTier: ctx.trustTier })
+        return ok({
+          finalText: '',
+          proposals: [{ type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] }],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    })
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-codex-first',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['codex', 'claude'], concurrency: 3 },
+      drivers: [makeMock('codex'), makeMock('claude')],
+      controlSocketPath: socket,
+      stateDir: dir,
+      env: { ...process.env, PULLD_OUTER_SANDBOX: '1' },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
+      expect(hello?._tag === 'DaemonHello' ? hello.drivers.find(d => d.kind === 'codex')?.trustTiers : undefined).toEqual(['trusted', 'untrusted'])
+      expect(hello?._tag === 'DaemonHello' ? hello.priority : 'bad').toBeUndefined()
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-codex-pr-review', backend: 'auto', trustTier: 'untrusted', allowedOutputs: ['post_review'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-codex-pr-review' && f.event.type === 'job.completed'))
+      expect(ran).toEqual([{ jobId: 'job-codex-pr-review', driver: 'codex', trustTier: 'untrusted' }])
+
+      await handle.controlReady
+      let status = ''
+      expect(await runCli(['status', '--socket', socket], { env: { HOME: dir }, stdout: text => status += text })).toBe(0)
+      expect(status).toContain('Providers: codex (ready), claude (ready)')
     }
     finally {
       await handle.stop()
@@ -2854,16 +3202,18 @@ describe('startPulldDaemon', () => {
   })
 
   it.each([
-    ['trusted', undefined, 'claude'],
-    ['untrusted', undefined, 'claude'],
-    ['untrusted', 'openai/gpt-5.5', 'opencode'],
-  ] as const)('reports the limit of Claude, or moves to an OpenCode that has a model (%s, %s)', async (trustTier, model, last) => {
+    ['opencode', 'trusted', undefined, undefined, 'claude'],
+    ['opencode', 'untrusted', undefined, undefined, 'claude'],
+    ['opencode', 'untrusted', 'openai/gpt-5.5', undefined, 'opencode'],
+    ['codex', 'untrusted', undefined, ['trusted'] as Array<'trusted' | 'untrusted'>, 'claude'],
+    ['codex', 'untrusted', undefined, ['trusted', 'untrusted'] as Array<'trusted' | 'untrusted'>, 'codex'],
+  ] as const)('reports the limit of Claude, or moves to the next program that can run the job (%s, %s, %s, %j)', async (next, trustTier, model, codexTiers, last) => {
     const ws = new MockWebSocket('ws://localhost')
     const runs: string[] = []
     const retryAt = new Date(Date.now() + 60 * 60_000).toISOString()
-    const makeDriver = (id: 'claude' | 'opencode'): AgentDriver => ({
+    const makeDriver = (id: 'claude' | 'opencode' | 'codex'): AgentDriver => ({
       id,
-      probe: async () => ({ kind: id, id, ready: true }),
+      probe: async () => ({ kind: id, id, ready: true, ...(id === 'codex' && codexTiers ? { trustTiers: codexTiers } : {}) }),
       run: async (ctx) => {
         runs.push(`${ctx.job.id}:${id}`)
         return id === 'claude'
@@ -2877,8 +3227,8 @@ describe('startPulldDaemon', () => {
       relayUrl: 'http://localhost:8787',
       token: 'tok',
       daemonId: 'daemon-limit',
-      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'opencode'] },
-      drivers: [makeDriver('claude'), makeDriver('opencode')],
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', next] },
+      drivers: [makeDriver('claude'), makeDriver(next)],
       env: { ...env, ...(model ? { PULLD_OPENCODE_MODEL: model } : {}) },
       bwrapAvailable: true,
       createWebSocket: () => ws as unknown as WebSocket,
@@ -2890,12 +3240,12 @@ describe('startPulldDaemon', () => {
       for (const id of ['job-limit-1', 'job-limit-2']) {
         ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id, backend: 'auto', trustTier, allowedOutputs: ['post_review'] }) })
         await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === id && f.event.type === 'job.completed'))
-        expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.jobId === id ? [f.event] : []).at(-1)).toMatchObject(last === 'opencode'
+        expect(ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' && f.jobId === id ? [f.event] : []).at(-1)).toMatchObject(last !== 'claude'
           ? { type: 'job.completed', status: 'succeeded' }
           : { type: 'job.completed', status: 'failed', failureReason: 'provider_capacity', limitConfirmed: true, retryAt, message: expect.stringContaining('reached its usage limit') })
       }
-      expect(runs).toEqual(last === 'opencode'
-        ? ['job-limit-1:claude', 'job-limit-1:opencode', 'job-limit-2:opencode']
+      expect(runs).toEqual(last !== 'claude'
+        ? ['job-limit-1:claude', `job-limit-1:${last}`, `job-limit-2:${last}`]
         : ['job-limit-1:claude'])
     }
     finally {
@@ -2975,7 +3325,8 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
 
-    // Untrusted-only codex driver inside PULLD_OUTER_SANDBOX=1 has empty trust-tier overlap and must be marked unavailable (never promoted to trusted).
+    // Untrusted-only codex driver inside --sandbox docker has empty trust-tier overlap and must be marked unavailable (never promoted to trusted).
+    const emptyOverlapDir = await mkdtemp(join(tmpdir(), 'pulld-overlap-'))
     const emptyOverlapSockets: MockWebSocket[] = []
     const untrustedOnlyCodex: AgentDriver = {
       id: 'codex',
@@ -2989,7 +3340,10 @@ describe('startPulldDaemon', () => {
       daemonId: 'daemon-empty-overlap',
       profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['codex'], concurrency: 1 },
       drivers: [untrustedOnlyCodex],
-      env: { ...process.env, PULLD_OUTER_SANDBOX: '1' },
+      sandboxBackend: 'docker',
+      dockerImage: 'pulld-test:latest',
+      stateDir: emptyOverlapDir,
+      env: { ...process.env, PULLD_OUTER_SANDBOX: '0' },
       createWebSocket: (url) => {
         const ws = new MockWebSocket(url)
         emptyOverlapSockets.push(ws)
@@ -3018,6 +3372,7 @@ describe('startPulldDaemon', () => {
     }
     finally {
       await overlapHandle.stop()
+      await rm(emptyOverlapDir, { recursive: true, force: true })
     }
   })
 
@@ -3575,7 +3930,7 @@ describe('startPulldDaemon', () => {
     const review = { type: 'post_review', prNumber: 7, event: 'APPROVE', body: '', comments: [], findings: [{ ...readable, severity: 'urgent' }] }
     const comment = { type: 'comment', target: 'pr', number: 7, body: 'Thanks.' }
     const merge = { type: 'enable_auto_merge', prNumber: 7 }
-    const reason = 'Partial review: 1 finding could not be read: "Wrong greeting".'
+    const reason = 'Partial review: 1 problem could not be read in full: "Wrong greeting".'
 
     /** Runs one job. Each turn of the agent gives the next answer, and each check of a patch fails. */
     async function runJob(job: Partial<JobSpec>, answers: unknown[][]) {
@@ -3628,6 +3983,17 @@ describe('startPulldDaemon', () => {
       expect(sent).toEqual([])
       expect(status).toMatchObject({ status: 'failed' })
       expect(logs).not.toContain('Partial review')
+    })
+
+    it('passes on a text without a list of problems, and claims nothing about it', async () => {
+      const { findings: _findings, ...text } = { ...review, body: 'The fee is added twice.' }
+      const { sent, status } = await runJob({ readsPartialReview: true }, [[text, comment, merge]])
+      expect(sent.map(event => event.proposal.type)).toEqual(['post_review', 'comment'])
+      expect(sent[0]!.proposal).toMatchObject({ body: 'The fee is added twice.' })
+      expect(sent[0]!.proposal).not.toHaveProperty('findings')
+      expect(status).toMatchObject({ status: 'succeeded' })
+      // Without words, there is nothing to show.
+      expect((await runJob({ readsPartialReview: true }, [[{ ...text, body: '' }]])).status).toMatchObject({ status: 'failed' })
     })
 
     // Here the merge is the work, and the review is only an extra.

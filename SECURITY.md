@@ -12,7 +12,7 @@ Include:
 - The smallest steps that show the problem.
 
 Remove real tokens, keys and private code from your report.
-Harlan reads every report himself and replies as soon as he can.
+GitHub sends your report in private to the people who maintain Pulldemon.
 
 ## Supported versions
 
