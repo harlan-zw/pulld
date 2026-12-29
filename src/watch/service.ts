@@ -37,6 +37,8 @@ export interface WatchServiceOptions {
   pulldemonBin?: string
   dryRun?: boolean
   retryMs?: number
+  /** Runs before a failed reinstall restores and restarts the previous service file. */
+  onRollback?: () => void
 }
 
 export interface InstalledWatchService {
@@ -226,6 +228,7 @@ export async function installWatchService(options: WatchServiceOptions = {}): Pr
         rmSync(unitPath, { force: true })
     }
     else if (previousContent !== undefined) {
+      options.onRollback?.()
       writeFileSync(unitPath, previousContent, { mode: 0o644 })
       await run(start, options)
     }

@@ -2,7 +2,7 @@ import type { CliDeps } from '../src/cli.ts'
 import type { AgentDriver } from '../src/drivers/types.ts'
 import type { TaskFailure } from '../src/types.ts'
 import type { FakeGitHub } from './fixtures/fake-github.ts'
-import { readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { parseCliArguments } from '../src/cli-arguments.ts'
@@ -307,6 +307,64 @@ Reviews stop when you log out of this machine. To keep them on, run:
     const { output, code } = install(['--install'])
     expect(await code).toBe(1)
     expect(output.err).toBe('Pulldemon already watches in another terminal. Stop it there with Ctrl+C, then try again.\n')
+  })
+
+  it('refuses reinstall when an existing unit file is present but a foreground watcher still owns the socket', async () => {
+    const session = watch('acme/app')
+    await until(() => session.output.out.includes('GitHub answers.'))
+    await mkdir(join(github.root, 'systemd/user'), { recursive: true })
+    await writeFile(unit(), '[Unit]\nDescription=old\n')
+
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const { output, code } = install(['acme/app', '--install'], { starts: false })
+    await until(() => ran.includes('loginctl show-user ana --property=Linger') || ran.length >= 4)
+    vi.setSystemTime(Date.now() + 60_000)
+    expect(await code).toBe(1)
+    vi.useRealTimers()
+    expect(output.err).toBe('Pulldemon already watches in another terminal. Stop it there with Ctrl+C, then try again.\n')
+  })
+
+  it('preserves previous watch settings when service installation fails', async () => {
+    const settingsPath = join(github.root, 'pulld/watch.json')
+    await mkdir(join(github.root, 'pulld'), { recursive: true })
+    const previous = JSON.stringify({ repositories: ['acme/app'], dailyLimit: 5 }, null, 2)
+    await writeFile(settingsPath, previous)
+
+    const { code } = install(['acme/app', '--daily-limit', '12', '--install'], {
+      deps: {
+        exec: async (command, argv, execOptions) => {
+          if (command === 'gh')
+            return runProgram(command, argv, execOptions)
+          if (argv.includes('restart'))
+            return { exitCode: 1, stdout: '', stderr: 'Failed to start unit' }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+      },
+    })
+    expect(await code).toBe(1)
+    expect(await readFile(settingsPath, 'utf8')).toBe(previous)
+  })
+
+  it('checks repository access in the stripped service environment without terminal-only GH_TOKEN', async () => {
+    const binDir = join(github.root, 'stripped-gh-bin')
+    await mkdir(binDir, { recursive: true })
+    await writeFile(join(binDir, 'gh'), `#!/bin/sh
+if [ -n "$GH_TOKEN" ]; then
+  printf 'HTTP/2.0 200 OK\\r\\nDate: Thu, 24 Dec 2026 12:00:00 GMT\\r\\n\\r\\n[]'
+  exit 0
+fi
+printf 'HTTP/2.0 401 Unauthorized\\r\\n\\r\\n'
+printf 'Run gh auth login\\n' >&2
+exit 1
+`, { mode: 0o755 })
+
+    const { output, code } = cli(['watch', 'acme/app', '--install'], undefined, {
+      watchService,
+      env: { ...github.env, PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`, USER: 'ana', XDG_STATE_HOME: join(github.root, 'state'), GH_TOKEN: 'terminal-only-secret' },
+    })
+    expect(await code).toBe(1)
+    expect(output.err).toContain('Not installed.')
+    expect(output.err).toContain('gh auth login')
   })
 
   it('shows the whole plan on a dry run, and changes nothing', async () => {
