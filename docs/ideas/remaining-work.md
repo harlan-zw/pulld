@@ -69,7 +69,7 @@ Tested, and not worth building:
 
 - **Risky folders from history.** In 1,145 merged pull requests, folders that needed fixes before were hardly better than random folders.
 - **No review for version bumps.** It would have lost a real blocking problem.
-- **More ways to look for bugs in Claude's prompt.** "Find the bugs first" went from 52 to 63 of 104 known bugs. A second look at the parts without a finding gave 68, and one pass for each question gave 66. Both are inside the noise of one run.
+- **More ways to look for bugs in Claude's prompt.** "Find the bugs first" went from 52 to 63 of 104 known bugs. A second look at the parts without a finding gave 68, and one pass for each question gave 66. Neither reached the 10% that we had asked for before the test.
 - **Claude Code's own `/code-review` in the service.** It found 71 of 104, but it called every problem high, so it blocked 24 of 24 pull requests. It also had 0.62 weak remarks for each review, against 0.04.
 - **"Find the bugs first" for Codex.** It found 72 instead of 63 of 104, but weak remarks went from 0.54 to 2 for each review, and it used three times the tokens.
 - **The smallest model for small changes.** Both of its findings were wrong. In a test with 18 planted bugs, twice each, it missed 2 of 36, and once asked to merge the bug. The standard model missed none and was as fast.
