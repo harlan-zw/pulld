@@ -2299,8 +2299,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body', repository }),
       proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body', repository }),
       ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body', repository }) } : {}),
-      // The posted comment also holds an encoded copy, which no later step can clean.
-      ...(options.post && finding.path ? { path: redactSecrets(finding.path, { privateDetails }) } : {}),
+      // A pull request comment also holds an encoded copy, which no later step can clean.
+      ...((options.post || prNumber !== undefined) && finding.path ? { path: redactSecrets(finding.path, { privateDetails }) } : {}),
     }))
 
   const ownReview = usesOwnReview ? selectedDriver.review : undefined

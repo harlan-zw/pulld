@@ -33,22 +33,33 @@ export function createOwnerReader({ profile, profilePath, readAccountId }: {
     if (you === undefined)
       return err({ _tag: 'Authorization', message: 'GitHub did not say who you are. Run gh auth login.' })
     const change = readPullRequestChange(pullRequest)
-    const person = await readTrustedPerson(readId, profile, profilePath, change)
+    let missedMineLookup = false
+    const readForPullRequest = async (path: string): Promise<number | undefined> => {
+      const id = await readId(path)
+      if (id === undefined && path !== 'user')
+        missedMineLookup = true
+      return id
+    }
+    const person = await readTrustedPerson(readForPullRequest, profile, profilePath, change)
     // This asks only about ownership, so it describes a machine that has everything it needs.
     const { planLogin } = decideProviderAccess({ change, person, machine: { sandbox: 'bwrap', ci: false, root: false } })
     if (planLogin._tag === 'Allowed')
       return ok({ _tag: 'Yours' })
     const author = change._tag === 'PullRequest' ? change.author?.id : undefined
-    return ok(author !== undefined && (author === you || person.mineIds.includes(author))
-      ? { _tag: 'Excluded', reason: planLogin.reason }
-      : { _tag: 'SomeoneElse' })
+    if (author !== undefined && (author === you || person.mineIds.includes(author)))
+      return ok({ _tag: 'Excluded', reason: planLogin.reason })
+    if (author !== undefined && missedMineLookup)
+      return ok({ _tag: 'Unknown' })
+    return ok({ _tag: 'SomeoneElse' })
   }
 }
 
 /** Reasons that say nothing about the change. Right after a push, the checks of the repository still run. */
 const CHECKS_STILL_RUN = new Set(['CI pending', 'CI unverified'])
 
-function readResult({ verdict, blockingCount, riskFlag, context, partial, reading, outcome, report }: LocalReviewResult): ReviewResult {
+function readResult({ status, verdict, blockingCount, riskFlag, context, partial, reading, outcome, report }: LocalReviewResult): ReviewResult {
+  if (status === 'no_changes')
+    return reading?.leftOut ? { _tag: 'NoChanges', reason: reading.leftOut } : { _tag: 'NoChanges' }
   if (verdict === 'blocked')
     return { _tag: 'Problems', count: Math.max(1, blockingCount) }
   if (verdict === 'dismiss')
@@ -60,6 +71,8 @@ function readResult({ verdict, blockingCount, riskFlag, context, partial, readin
   const waitsForChecks = !riskFlag || CHECKS_STILL_RUN.has(riskFlag.label)
   if (outcome === 'partial' || Boolean(reading?.leftOut) || Boolean(report?.leftOut) || riskFlag?.label.includes('incomplete'))
     return { _tag: 'Partial', reason: (waitsForChecks ? undefined : riskFlag?.reason) ?? reading?.leftOut ?? report?.leftOut ?? 'It could not read the whole change.' }
+  if (outcome === 'look')
+    return { _tag: 'Look', reason: (waitsForChecks ? undefined : riskFlag?.reason) ?? report?.read?.reason ?? report?.caution ?? report?.doubt ?? 'The review asks you to look before you merge.' }
   return waitsForChecks ? { _tag: 'Clear' } : { _tag: 'Look', reason: riskFlag!.reason ?? `${riskFlag!.label}.` }
 }
 
@@ -87,15 +100,19 @@ export function createReviewSteps({ env, cwd, exec, checkReady, runReview = runL
       const answer = await runReview({ target: url, post: false, unattended: true, signal, env, cwd })
       if (answer._tag === 'Err')
         return err(toOneLine(answer.error))
-      const { headSha, baseSha, renderedMarkdown } = answer.value
+      const { status, headSha, baseSha, renderedMarkdown } = answer.value
       // The next check finds the new target and starts again. A comment must never describe another comparison.
       if (answer.value.baseRef && answer.value.baseRef !== baseRef)
         return err({ _tag: 'Transient', message: `The pull request now targets ${answer.value.baseRef}.` })
-      return headSha && baseSha
-        ? ok({ result: readResult(answer.value), headSha, baseSha, body: renderedMarkdown })
-        : err({ _tag: 'Permanent', message: 'The review did not say which commit it read.' })
+      if (!headSha || !baseSha)
+        return err({ _tag: 'Permanent', message: 'The review did not say which commit it read.' })
+      if (status !== 'no_changes' && renderedMarkdown.trim().length === 0)
+        return err({ _tag: 'Permanent', message: 'The review did not produce a comment.' })
+      return ok({ result: readResult(answer.value), headSha, baseSha, body: status === 'no_changes' ? '' : renderedMarkdown })
     },
     post: async ({ repository, number, baseRef }, { headSha, body }) => {
+      if (body.trim().length === 0)
+        return ok({})
       const posted = await publish({ exec, cwd, repository, prNumber: number, headSha, baseRef, body: () => body })
       return posted._tag === 'Ok' ? ok({ url: posted.value.url }) : posted
     },

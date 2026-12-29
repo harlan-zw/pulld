@@ -67,6 +67,13 @@ describe('whose pull requests pulldemon watch reviews', () => {
     // A failed answer is not remembered.
     expect(lookups).toEqual(['user', 'user'])
   })
+
+  it('marks ownership unknown instead of hiding or stalling when a "mine" lookup fails', async () => {
+    const { read, lookups } = owners({ mine: ['ana-agent[bot]'] }, { user: 7 })
+    expect(await read(pull(AGENT))).toEqual(ok({ _tag: 'Unknown' }))
+    expect(await read(pull(AGENT))).toEqual(ok({ _tag: 'Unknown' }))
+    expect(lookups).toEqual(['user', 'users/ana-agent%5Bbot%5D', 'users/ana-agent%5Bbot%5D'])
+  })
 })
 
 const request: ReviewRequest = { repository: 'acme/app', number: 12, url: 'https://github.com/acme/app/pull/12', headSha: 'a'.repeat(40), baseRef: 'main', signal: new AbortController().signal }
@@ -138,6 +145,16 @@ describe('the review step of pulldemon watch', () => {
     expect(await steps(ok(partial)).steps.review(request)).toMatchObject(ok({ result: { _tag: 'Partial', reason: 'It could read only the diff, not the whole files.' } }))
   })
 
+  it('asks a person to look when outcome is look even while checks still run', async () => {
+    const look = result({
+      verdict: 'review',
+      outcome: 'look',
+      riskFlag: { kind: 'review', label: 'CI pending', reason: 'CI checks are still pending.' },
+      report: { problems: [], possible: [], notes: [], files: 1, read: { path: 'db/schema.sql', reason: 'Drops a table.' } },
+    })
+    expect(await steps(ok(look)).steps.review(request)).toMatchObject(ok({ result: { _tag: 'Look', reason: 'Drops a table.' } }))
+  })
+
   it.each([
     ['ran out of time', { partial: { reason: 'Time ran out after 30 minutes.' }, riskFlag: { kind: 'review', label: 'partial review', reason: 'This review is partial. Run it again.' } }, 'Time ran out after 30 minutes.'],
     ['did not see every file', { reading: { leftOut: '2 built files were not read.' }, riskFlag: { kind: 'review', label: 'file not read', reason: '2 built files were not read.' } }, '2 built files were not read.'],
@@ -179,5 +196,16 @@ describe('the review step of pulldemon watch', () => {
     expect(await post(request, review)).toEqual(ok({ url: 'https://github.com/acme/app/pull/12#issuecomment-1' }))
     expect(publish).toHaveBeenCalledWith(expect.objectContaining({ repository: 'acme/app', prNumber: 12, headSha: 'c'.repeat(40), baseRef: 'main' }))
     expect(publish.mock.calls[0]![0].body(undefined)).toBe('saved')
+  })
+
+  it('skips publishing a blank comment for an empty diff so earlier reviews stay intact', async () => {
+    const empty = result({ status: 'no_changes', verdict: 'no_changes', renderedMarkdown: '' })
+    const { publish, steps: { review, post } } = steps(ok(empty))
+    const reviewed = await review(request)
+    expect(reviewed).toEqual(ok({ result: { _tag: 'NoChanges' }, headSha: request.headSha, baseSha: 'b'.repeat(40), body: '' }))
+    if (reviewed._tag !== 'Ok')
+      return
+    expect(await post(request, reviewed.value)).toEqual(ok({}))
+    expect(publish).not.toHaveBeenCalled()
   })
 })
