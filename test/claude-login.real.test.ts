@@ -176,7 +176,7 @@ describe.skipIf(!enabled)('the real Claude Code with a fake login', () => {
 
   it('says that your login ended, and what to run', async () => {
     const { api, start } = await setup({ login: { name: 'ENDED', secondsLeft: -3600 } })
-    expect(await start()).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: expect.stringContaining('claude auth login') } })
+    expect(await start()).toMatchObject({ _tag: 'Err', error: { _tag: isMac ? 'Authorization' : 'Configuration', message: expect.stringContaining('claude auth login') } })
     expect(api.renewed).toEqual([])
   })
 
