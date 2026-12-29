@@ -20,9 +20,9 @@ const UNIT = 'pulldemon-watch.service'
 const LABEL = 'dev.pulld.watch'
 /** Folders that a terminal can move. The service must read the same settings and logins. None of these is a secret. */
 const FOLDERS = ['XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GH_CONFIG_DIR'] as const
-/** The variables that reach a background service. Keys and tokens from a terminal never do. */
+/** The variables that reach a background service. systemd and launchd set the user name. Keys and tokens from a terminal never get there. */
 export function serviceEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return Object.fromEntries(['HOME', 'PATH', ...FOLDERS].flatMap(name => env[name] === undefined ? [] : [[name, env[name]]]))
+  return Object.fromEntries(['HOME', 'PATH', 'USER', 'LOGNAME', ...FOLDERS].flatMap(name => env[name] === undefined ? [] : [[name, env[name]]]))
 }
 
 /** launchd needs a moment to end the old copy before it accepts the new one. */
@@ -37,6 +37,8 @@ export interface WatchServiceOptions {
   pulldemonBin?: string
   dryRun?: boolean
   retryMs?: number
+  /** Runs before a failed reinstall restores and restarts the previous service file. */
+  onRollback?: () => void
 }
 
 export interface InstalledWatchService {
@@ -226,6 +228,7 @@ export async function installWatchService(options: WatchServiceOptions = {}): Pr
         rmSync(unitPath, { force: true })
     }
     else if (previousContent !== undefined) {
+      options.onRollback?.()
       writeFileSync(unitPath, previousContent, { mode: 0o644 })
       await run(start, options)
     }
@@ -241,6 +244,46 @@ export async function installWatchService(options: WatchServiceOptions = {}): Pr
 export function isWatchServiceInstalled(options: WatchServiceOptions = {}): boolean {
   const planned = plan(options)
   return planned._tag === 'Ok' && existsSync(planned.value.unitPath)
+}
+
+export type WatchServicePid
+  = | { _tag: 'Running', pid: number }
+    | { _tag: 'NotRunning' }
+    | { _tag: 'Unknown' }
+
+/** Reads the PID that the service manager currently runs for the watcher, when the manager reports one. */
+export async function readWatchServicePid(options: WatchServiceOptions = {}): Promise<WatchServicePid> {
+  const { platform = process.platform, exec = defaultServiceExec, uid } = options
+  if (platform === 'linux') {
+    const answer = await exec('systemctl', ['--user', 'show', '--property=MainPID', '--value', UNIT]).catch(() => undefined)
+    if (!answer || answer.exitCode !== 0)
+      return { _tag: 'Unknown' }
+    const text = answer.stdout.trim()
+    if (!/^\d+$/.test(text))
+      return { _tag: 'Unknown' }
+    const pid = Number(text)
+    return pid > 0 ? { _tag: 'Running', pid } : { _tag: 'NotRunning' }
+  }
+  if (platform === 'darwin') {
+    const target = `gui/${resolveUserUid(uid)}/${LABEL}`
+    const answer = await exec('launchctl', ['print', target]).catch(() => undefined)
+    if (!answer)
+      return { _tag: 'Unknown' }
+    if (answer.exitCode !== 0) {
+      const reason = (answer.stderr || answer.stdout).trim()
+      return isLaunchdNotLoaded(answer.exitCode, reason) ? { _tag: 'NotRunning' } : { _tag: 'Unknown' }
+    }
+    const text = answer.stdout.trim()
+    if (!text)
+      return { _tag: 'Unknown' }
+    const pidMatch = /\bpid\s*=\s*(\d+)/.exec(text)
+    if (pidMatch) {
+      const pid = Number(pidMatch[1])
+      return pid > 0 ? { _tag: 'Running', pid } : { _tag: 'NotRunning' }
+    }
+    return /\bstate\s*=/.test(text) ? { _tag: 'NotRunning' } : { _tag: 'Unknown' }
+  }
+  return { _tag: 'Unknown' }
 }
 
 export async function uninstallWatchService(options: WatchServiceOptions = {}): Promise<Result<{ removed: boolean }, TaskFailure>> {
