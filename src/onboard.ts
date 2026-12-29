@@ -1,13 +1,19 @@
+import type { CostlyFiles, CostlyGroup } from './costly-files.ts'
+import type { MergeHabits } from './merge-habits.ts'
 import type { PresetBucket } from './presets/policy.ts'
+import type { RepoPulldConfig } from './repo-policy.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { findCostlyFiles, formatCostlyFiles, formatSensitivePaths, listTrackedFiles } from './costly-files.ts'
 import { loadE2eeKeyPair, parseE2eePublicKey, resolveDefaultE2eeKeyPath } from './crypto.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
+import { formatMergeHabits } from './merge-habits.ts'
 import { isPresetBucket } from './presets/policy.ts'
 import { DEFAULT_PUBLIC_RELAY_URL } from './public-relay.ts'
+import { loadRepoPulldConfig, parseRepoPulldConfigYaml } from './repo-policy.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const MAX_ONBOARD_URL_CHARS = 2048
@@ -57,6 +63,8 @@ export interface OnboardExecOptions {
   cwd?: string
   /** How much of stdout to keep. A large diff needs more than the default. */
   maxOutputChars?: number
+  /** Stops the program after this time. */
+  timeoutMs?: number
 }
 
 export interface OnboardExecResult {
@@ -88,6 +96,12 @@ export interface OnboardPlannedFile {
   content: string
 }
 
+/** The careful answer is the default. It never removes a protection. */
+export interface SetupQuestion {
+  question: string
+  careful: 'yes' | 'no'
+}
+
 export interface OnboardRepoOptions {
   repo: string
   relayUrl: string
@@ -104,6 +118,12 @@ export interface OnboardRepoOptions {
   pool?: string
   prConformance?: boolean
   forkCommands?: boolean
+  /** A clear yes to the costly files that setup finds in `dir`. */
+  markSensitive?: boolean
+  /** Shows what setup found on one screen, then asks. Leave it out when nobody can answer. Undefined stops the setup. */
+  confirm?: (screen: string, questions: readonly SetupQuestion[]) => Promise<boolean[] | undefined>
+  /** Reads how the repository merges. Setup calls it only when a person can answer. */
+  readHabits?: () => Promise<MergeHabits>
   varsOnly?: boolean
   dir?: string
   force?: boolean
@@ -120,6 +140,11 @@ export interface OnboardRepoResult {
   variables: OnboardPlannedVariable[]
   secrets: OnboardPlannedSecret[]
   plannedFiles: OnboardPlannedFile[]
+  /** Missing when setup has no folder to read. */
+  costlyFiles?: CostlyFiles
+  mergeHabits?: MergeHabits
+  /** A person saw the findings before they answered. */
+  asked?: true
   writtenFiles: string[]
   skippedFiles: string[]
 }
@@ -483,7 +508,7 @@ async function defaultOnboardExec(
   })
 }
 
-type OnboardPlan = Pick<OnboardRepoResult, 'variables' | 'secrets' | 'plannedFiles' | 'reviewOnly'>
+type OnboardPlan = Pick<OnboardRepoResult, 'variables' | 'secrets' | 'plannedFiles' | 'costlyFiles' | 'mergeHabits' | 'asked' | 'reviewOnly'>
 
 async function reviewPublicKey(options: OnboardRepoOptions): Promise<Result<string, TaskFailure>> {
   if (options.publicKey !== undefined) {
@@ -494,7 +519,7 @@ async function reviewPublicKey(options: OnboardRepoOptions): Promise<Result<stri
   if (existing._tag === 'Err')
     return existing
   if (!existing.value)
-    return err({ _tag: 'Configuration', message: 'Run "pulld login" first or pass your daemon public key with --public-key.' })
+    return err({ _tag: 'Configuration', message: 'Run "npx pulldemon login" first or pass your daemon public key with --public-key.' })
   return ok(existing.value.publicKey)
 }
 
@@ -505,6 +530,8 @@ async function planReviews(options: OnboardRepoOptions, relayUrl: string): Promi
     return err({ _tag: 'Configuration', message: '--review-only uses the built-in GitHub Actions token. Remove custom bot and credential options.' })
   if (options.preset !== undefined || options.prConformance || options.aiPolicyUrl !== undefined)
     return err({ _tag: 'Configuration', message: 'Remove --preset, --pr-conformance and --ai-policy-url for --review-only setup.' })
+  if (options.markSensitive)
+    return err({ _tag: 'Configuration', message: '--review-only writes no .pulld.yaml. Remove --mark-sensitive, then add the lines that setup prints.' })
 
   const key = await reviewPublicKey(options)
   if (key._tag === 'Err')
@@ -654,6 +681,69 @@ function planWorkflows(options: OnboardRepoOptions, relayUrl: string, cwd: strin
   return ok({ variables, secrets, plannedFiles })
 }
 
+/** Finds costly files that the rules of this configuration do not mark. */
+async function findUnmarkedFiles(dir: string, { policy, protectedPaths = [] }: RepoPulldConfig): Promise<Result<CostlyGroup[], TaskFailure>> {
+  const files = await listTrackedFiles(dir)
+  return files._tag === 'Err' ? files : ok(findCostlyFiles(files.value, { sensitivePaths: policy.mergeRisk.sensitivePaths, protectedPaths }))
+}
+
+async function readHabits({ dryRun, confirm, readHabits: read }: OnboardRepoOptions): Promise<MergeHabits> {
+  if (dryRun)
+    return { _tag: 'NotRead', reason: 'A preview asks GitHub nothing.' }
+  return confirm && read ? read() : { _tag: 'NotRead', reason: 'Setup reads them only when a person can answer.' }
+}
+
+/**
+ * Shows how the repository merges and which files look costly, and asks about both on one screen.
+ * Only a new `.pulld.yaml` takes the answers. A file that is there already belongs to the person.
+ */
+async function planFindings(plan: OnboardPlan, options: OnboardRepoOptions, dir: string | undefined): Promise<Result<OnboardPlan, TaskFailure>> {
+  if (dir === undefined || options.varsOnly)
+    return options.markSensitive ? err({ _tag: 'Configuration', message: '--mark-sensitive needs --dir, and does not work with --vars-only.' }) : ok(plan)
+  const newConfig = plan.plannedFiles.find(file => file.relativePath === '.pulld.yaml' && (options.force || !existsSync(join(dir, file.relativePath))))
+  const config = newConfig ? parseRepoPulldConfigYaml(newConfig.content) : await loadRepoPulldConfig(dir)
+  const unmarked = config._tag === 'Err' ? config : await findUnmarkedFiles(dir, config.value)
+  if (unmarked._tag === 'Err' && options.markSensitive)
+    return unmarked
+
+  let habits = await readHabits(options)
+  if (habits._tag === 'Read')
+    // With --review-only, no setting changes a review. A setting that is there already is the choice of the person.
+    habits = { ...habits, offers: options.reviewOnly ? [] : habits.offers.filter(({ key }) => config._tag === 'Ok' && config.value[key] === undefined) }
+  let costly: CostlyFiles = unmarked._tag === 'Err' ? { _tag: 'NotRead', reason: unmarked.error.message } : { _tag: 'Found', groups: unmarked.value, status: 'by_hand' }
+  let lines = ''
+  let asked = false
+  if (newConfig) {
+    const offers = habits._tag === 'Read' ? habits.offers : []
+    const groups = costly._tag === 'Found' ? costly.groups : []
+    const asksCostly = groups.length > 0 && !options.markSensitive
+    if (groups.length > 0 && (options.markSensitive || options.dryRun))
+      costly = { _tag: 'Found', groups, status: options.markSensitive ? 'marked' : 'offered' }
+    if (options.confirm && !options.dryRun && (offers.length > 0 || asksCostly)) {
+      const screen = [formatMergeHabits(habits._tag === 'Read' ? { ...habits, offers: [] } : habits), formatCostlyFiles(asksCostly ? { _tag: 'Found', groups, status: 'offered' } : costly)]
+      const answers = await options.confirm(screen.join('\n'), [...offers, ...(asksCostly ? [{ question: 'Mark the costly files as sensitive?', careful: 'yes' as const }] : [])])
+      if (!answers)
+        return err({ _tag: 'Configuration', message: 'You stopped the setup. Nothing changed.' })
+      asked = true
+      const accepted = offers.filter((_, index) => answers[index])
+      lines += accepted.map(({ yaml }) => yaml).join('')
+      if (habits._tag === 'Read')
+        habits = { ...habits, written: accepted.map(({ key }) => key) }
+      if (asksCostly)
+        costly = { _tag: 'Found', groups, status: answers[offers.length] ? 'accepted' : 'declined' }
+    }
+    if (costly._tag === 'Found' && (costly.status === 'marked' || costly.status === 'accepted'))
+      lines += formatSensitivePaths(groups)
+  }
+  return ok({
+    ...plan,
+    plannedFiles: plan.plannedFiles.map(file => file === newConfig ? { ...file, content: file.content + lines } : file),
+    mergeHabits: habits,
+    costlyFiles: costly,
+    ...(asked ? { asked } : {}),
+  })
+}
+
 /** Preview or apply one repository plan. No GitHub calls run during preview. */
 export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Result<OnboardRepoResult, TaskFailure>> {
   const parsedRepo = parseRepositoryName(options.repo)
@@ -667,9 +757,12 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
   const targetDir = validatePathArg(options.dir, '--dir', cwd)
   if (targetDir._tag === 'Err')
     return targetDir
-  const plan = options.reviewOnly
+  const setup = options.reviewOnly
     ? await planReviews(options, relayRes.value)
     : planWorkflows(options, relayRes.value, cwd)
+  if (setup._tag === 'Err')
+    return setup
+  const plan = await planFindings(setup.value, options, targetDir.value)
   if (plan._tag === 'Err')
     return plan
 
@@ -834,6 +927,17 @@ export function formatOnboardTextOutput(result: OnboardRepoResult, options: { va
     for (const file of result.plannedFiles)
       lines.push(`  - ${file.relativePath}`)
   }
+
+  const { asked, mergeHabits, costlyFiles } = result
+  // After the questions, only the answers are news.
+  if (mergeHabits && !(asked && (mergeHabits._tag === 'NotRead' || mergeHabits.offers.length === 0)))
+    lines.push('', formatMergeHabits(mergeHabits).trimEnd())
+  if (costlyFiles && !(asked && (costlyFiles._tag === 'NotRead' || costlyFiles.groups.length === 0)))
+    lines.push('', formatCostlyFiles(costlyFiles, result.reviewOnly).trimEnd())
+  if (costlyFiles?._tag === 'Found' && costlyFiles.status === 'offered')
+    lines.push('To mark them, add --mark-sensitive to the command.')
+  if (result.action === 'applied' && result.plannedFiles.some(file => file.relativePath === '.pulld.yaml' && /^(?:optionalChecks|mergeRisk):/m.test(file.content)))
+    lines.push('', 'These settings count when .pulld.yaml is on your default branch.')
 
   if (result.reviewOnly) {
     lines.push('', 'Only non-draft pull requests from this repository trigger reviews.')

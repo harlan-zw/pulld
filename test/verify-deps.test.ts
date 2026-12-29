@@ -113,7 +113,7 @@ describe('ensureVerifyDependencies', () => {
       })
       expect(res).toEqual({ _tag: 'Ok', value: true })
       expect(calls).toHaveLength(2)
-      expect(calls[0]!.file).toBe('bwrap')
+      expect(calls[0]!.file).toMatch(/(?:^|\/)bwrap$/)
       expect(calls[0]!.args).toContain('--unshare-pid')
       expect(calls[0]!.args).not.toContain('--unshare-net')
       expect(calls[0]!.args).toContain(join(dir, '.git'))
@@ -121,7 +121,7 @@ describe('ensureVerifyDependencies', () => {
       const gitRoIdx = calls[0]!.args.lastIndexOf('--ro-bind')
       expect(gitRoIdx).toBeGreaterThan(bindIdx)
       expect(calls[0]!.args).toContain('pnpm install --frozen-lockfile')
-      expect(calls[1]!.file).toBe('bwrap')
+      expect(calls[1]!.file).toMatch(/(?:^|\/)bwrap$/)
       expect(calls[1]!.args).toContain('pnpm install --frozen-lockfile --ignore-scripts')
       expect(calls[0]!.env.GITHUB_TOKEN).toBeUndefined()
       expect(calls[0]!.env.SENTRY_READ_TOKEN).toBeUndefined()
@@ -168,7 +168,7 @@ describe('ensureVerifyDependencies', () => {
         },
       })
       expect(res).toEqual({ _tag: 'Ok', value: true })
-      expect(calls[0]!.file).toBe('bwrap')
+      expect(calls[0]!.file).toMatch(/(?:^|\/)bwrap$/)
       expect(calls[0]!.args).toContain('npm ci')
     }
     finally {
@@ -200,7 +200,7 @@ describe('ensureVerifyDependencies', () => {
     try {
       await mkdir(join(dir, '.git'))
       const inv = buildVerifyInvocation('pnpm test', dir, true)
-      expect(inv.command).toBe('bwrap')
+      expect(inv.command).toMatch(/(?:^|\/)bwrap$/)
       expect(inv.args).toContain('--unshare-net')
       const bindIdx = inv.args.indexOf('--bind')
       const gitRoIdx = inv.args.lastIndexOf('--ro-bind')

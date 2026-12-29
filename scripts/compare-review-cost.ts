@@ -13,7 +13,7 @@ function measure(revision: string) {
   const dir = mkdtempSync('.build/review-cost-')
   try {
     const tar = join(dir, 'src.tar')
-    execFileSync('git', ['archive', '--output', tar, revision, 'src'])
+    execFileSync('git', ['archive', '--output', tar, revision, 'src', 'plugins'])
     execFileSync('tar', ['-xf', tar, '-C', dir])
     mkdirSync(join(dir, 'scripts'))
     const harness = join(dir, 'scripts/review-cost.ts')

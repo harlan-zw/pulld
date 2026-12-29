@@ -2,7 +2,7 @@
 
 Use Pulldemon in GitHub Actions with zero API keys on GitHub runners.
 GitHub Actions authenticates to your Cloudflare relay with short-lived OIDC tokens (`id-token: write`).
-Your local daemon runs coding agents with your existing CLI logins and proposes structured safe outputs.
+Your local daemon runs coding agents on your machine and proposes structured safe outputs.
 Read [COMPLIANCE.md](../../COMPLIANCE.md) before connecting a personal subscription to CI.
 
 ## Architecture
@@ -24,7 +24,8 @@ flowchart LR
 Pulldemon requires Node.js 24 or newer on your daemon host.
 
 1. Authenticate your local CLI (`claude auth login`, `codex login`, `agy`, or `opencode`) and check driver readiness.
-   The daemon [uses Codex for repairs, not for reviews](sandbox.md#what-each-job-may-do), so set up another one too:
+   For daemon reviews, Codex runs [without a shell](sandbox.md#what-each-job-may-do) when its startup self-probe passes; otherwise it runs repairs only.
+   In its default sandbox, the daemon cannot use these logins. It needs an API key or a local model there. The [sandbox guide](sandbox.md) shows a setup that can use them.
 
 ```bash
 pulld auth
@@ -72,7 +73,8 @@ jobs:
 ```
 
 Pulldemon reads `vars.PULLD_RELAY_URL` automatically.
-If `PULLD_RELAY_URL` is unset or no daemon is online, the job exits neutrally.
+If `PULLD_RELAY_URL` is unset, the job does nothing and passes.
+If no daemon is online, see [what the check and the job show](operations.md#when-nobody-reviews-the-change).
 Customize review roles, ignored paths, and merge gates in `.pulld.yaml` without editing the GitHub Actions workflow.
 
 ## Reusable GitHub Actions workflows

@@ -23,3 +23,8 @@ const requiredCommands = ['start', 'ps', 'action', 'submit', 'watch', 'cancel']
 const missing = requiredCommands.filter(command => !help.includes(command))
 if (missing.length > 0)
   throw new Error(`The packaged CLI help did not list required commands: ${missing.join(', ')}.`)
+
+// Without its date, the program could never say that it is old, and nobody would notice. CI and the release demand it.
+const version = JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL('../../../bin/pulld.mjs', import.meta.url)), 'version', '--json'], options)) as { releasedAt?: string }
+if ((version.releasedAt !== undefined || process.env.PULLDEMON_NEEDS_DATE === '1') && !/^\d{4}-\d{2}-\d{2}$/.test(version.releasedAt ?? ''))
+  throw new Error('The build did not put its date into the program.')

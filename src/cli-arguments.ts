@@ -5,6 +5,7 @@ import type { SandboxBackend } from './sandbox.ts'
 import type { ServiceAction, ServiceMode } from './service.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
 import { VALID_COLLECTOR_ROUTINES } from './collectors.ts'
+import { parseRepositoryName } from './github-auth.ts'
 import { BUILTIN_ONBOARD_MONITORS, normalizeOnboardMonitors } from './onboard.ts'
 import { isValidToolName, VALID_BACKENDS, VALID_SAFE_OUTPUTS, VALID_TRIGGERS, VALID_TRUST_TIERS } from './protocol.ts'
 import { VALID_SANDBOX_BACKENDS } from './sandbox.ts'
@@ -167,6 +168,7 @@ export type CliCommand
     baseRef?: string
     prNumber?: number
     post: boolean
+    follow?: boolean
     preset?: string
     driver?: AgentBackend
     model?: string
@@ -198,6 +200,10 @@ export type CliCommand
     port?: number
     socketPath?: string
     allowedOrigins?: string[]
+    /** The repository of the reports, when it is not the one of the current folder. */
+    repository?: string
+    /** An App whose review comments the reports may trust. */
+    botName?: string
     noOpen: boolean
     json: boolean
   }
@@ -910,7 +916,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       const tokens = tokenizeArgs(
         rest,
         new Set(['--base', '--pr', '--preset', '--driver', '--model']),
-        new Set(['--post', '--unsafe-no-sandbox', '--json']),
+        new Set(['--post', '--follow', '--unsafe-no-sandbox', '--json']),
       )
       if (tokens._tag === 'Err')
         return tokens
@@ -938,6 +944,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
         ...(baseRef ? { baseRef } : {}),
         ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
         post: tokens.value.booleans.has('--post'),
+        ...(tokens.value.booleans.has('--follow') ? { follow: true } : {}),
         ...(preset ? { preset } : {}),
         ...(rawDriver ? { driver: rawDriver as AgentBackend } : {}),
         ...(model ? { model } : {}),
@@ -1018,7 +1025,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
     case 'ui': {
       const tokens = tokenizeArgs(
         rest,
-        new Set(['--port', '--socket', '--allowed-origin']),
+        new Set(['--port', '--socket', '--allowed-origin', '--repo', '--bot-name']),
         new Set(['--no-open', '--json']),
       )
       if (tokens._tag === 'Err')
@@ -1034,8 +1041,16 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
 
       const socketPath = tokens.value.values.get('--socket')
       const rawAllowedOrigin = tokens.value.values.get('--allowed-origin')
+      const repository = tokens.value.values.get('--repo')?.trim()
+      if (repository !== undefined && parseRepositoryName(repository)._tag === 'Err')
+        return err({ _tag: 'Configuration', message: 'Option --repo needs a name such as owner/name.' })
+      const botName = tokens.value.values.get('--bot-name')?.trim()
+      if (botName !== undefined && !/^[a-z\d][\w-]*\[bot\]$/i.test(botName))
+        return err({ _tag: 'Configuration', message: 'Option --bot-name needs the name of an App, such as "my-app[bot]".' })
       return ok({
         _tag: 'Ui',
+        ...(repository ? { repository } : {}),
+        ...(botName ? { botName } : {}),
         ...(port.value !== undefined ? { port: port.value } : {}),
         ...(socketPath ? { socketPath } : {}),
         ...(rawAllowedOrigin ? { allowedOrigins: [rawAllowedOrigin] } : {}),
@@ -1124,6 +1139,7 @@ export interface ParsedOnboardArgs {
   monitors?: string[]
   prConformance: boolean
   forkCommands: boolean
+  markSensitive: boolean
   varsOnly: boolean
   dir?: string
   force: boolean
@@ -1147,7 +1163,7 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
       '--monitors',
       '--dir',
     ]),
-    new Set(['--review-only', '--pr-conformance', '--fork-commands', '--vars-only', '--force', '--dry-run', '--json']),
+    new Set(['--review-only', '--pr-conformance', '--fork-commands', '--mark-sensitive', '--vars-only', '--force', '--dry-run', '--json']),
   )
   if (tokens._tag === 'Err')
     return tokens
@@ -1194,6 +1210,7 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
     ...(monitors !== undefined ? { monitors } : {}),
     prConformance: tokens.value.booleans.has('--pr-conformance'),
     forkCommands: tokens.value.booleans.has('--fork-commands'),
+    markSensitive: tokens.value.booleans.has('--mark-sensitive'),
     varsOnly: tokens.value.booleans.has('--vars-only'),
     ...(dir !== undefined ? { dir } : {}),
     force: tokens.value.booleans.has('--force'),
@@ -1299,6 +1316,7 @@ export interface ParsedServiceArgs {
   tokenFile?: string
   mode: ServiceMode
   withCatchup: boolean
+  fromSource: boolean
   lines?: number
   dryRun: boolean
   force: boolean
@@ -1310,7 +1328,7 @@ const VALID_SERVICE_ACTIONS = new Set<ServiceAction>(['install', 'status', 'rest
 
 export function parseServiceCliArgs(args: readonly string[]): Result<ParsedServiceArgs, TaskFailure> {
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h')
-    return ok({ mode: 'laptop', withCatchup: false, dryRun: false, force: false, json: false, help: true })
+    return ok({ mode: 'laptop', withCatchup: false, fromSource: false, dryRun: false, force: false, json: false, help: true })
 
   const action = args[0] as ServiceAction
   if (!VALID_SERVICE_ACTIONS.has(action)) {
@@ -1323,7 +1341,7 @@ export function parseServiceCliArgs(args: readonly string[]): Result<ParsedServi
   const tokens = tokenizeArgs(
     args.slice(1),
     new Set(['--relay', '--token-file', '--mode', '--lines']),
-    new Set(['--with-catchup', '--dry-run', '--force', '--json']),
+    new Set(['--with-catchup', '--from-source', '--dry-run', '--force', '--json']),
   )
   if (tokens._tag === 'Err')
     return tokens
@@ -1347,6 +1365,7 @@ export function parseServiceCliArgs(args: readonly string[]): Result<ParsedServi
     ...(tokenFile !== undefined ? { tokenFile } : {}),
     mode: rawMode,
     withCatchup: tokens.value.booleans.has('--with-catchup'),
+    fromSource: tokens.value.booleans.has('--from-source'),
     ...(linesRes.value !== undefined ? { lines: linesRes.value } : {}),
     dryRun: tokens.value.booleans.has('--dry-run'),
     force: tokens.value.booleans.has('--force'),
@@ -1519,11 +1538,14 @@ export function parseMonitorsCliArgs(args: readonly string[]): Result<ParsedMoni
 export const SERVICE_HELP_TEXT = `pulld service: Manage the local Pulld daemon OS service (launchd on macOS, systemd --user on Linux)
 
 Usage:
-  pulld service install [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--dry-run] [--force] [--json]
+  pulld service install [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--from-source] [--dry-run] [--force] [--json]
   pulld service status [--json]
   pulld service restart [--dry-run] [--json]
   pulld service logs [--lines N] [--json]
   pulld service uninstall [--dry-run] [--json]
+
+Options:
+  --from-source                   Run the service from your own clone of Pulldemon. Every branch that you check out there becomes the service.
 `
 
 export const RELAY_HELP_TEXT = `pulld relay: Deploy a self-hosted Pulld relay Worker to your own Cloudflare account
@@ -1576,6 +1598,7 @@ Options:
   --monitors <csv>                Generate pulld-monitors.yml for built-in monitors (ci-review,dependency-updates,eval-review,security-audit)
   --pr-conformance                Enable prConformance: true in .pulld.yaml
   --fork-commands                 Also generate pulld-commands.yml (requires pull_request_target enabled)
+  --mark-sensitive                Mark the costly files that setup finds as sensitive in a new .pulld.yaml, without a question
   --vars-only                     Only configure GitHub variables/secrets (skip workflow files)
   --dir <path>                    Local workspace directory to write workflows and .pulld.yaml
   --force                         Overwrite existing files when --dir is provided
@@ -1586,17 +1609,17 @@ Options:
 export const CLI_HELP_TEXT = `pulld: Self-hosted, zero-API-key pull request daemon for GitHub
 
 Usage:
-  pulld review [target] [--base REF] [--pr NUMBER] [--post] [--preset NAME] [--driver NAME] [--model ID] [--unsafe-no-sandbox] [--json]
+  pulld review [target] [--base REF] [--pr NUMBER] [--post] [--follow] [--preset NAME] [--driver NAME] [--model ID] [--unsafe-no-sandbox] [--json]
   pulld app create --relay URL [--org ORG] [--name NAME] [--allow-patches] [--port PORT] [--wrangler-dir DIR] [--skip-relay-check] [--no-open] [--json]
   pulld login [--relay URL] [--pool NAME] [--no-open] [--timeout SEC] [--json]
-  pulld ui [--port N] [--socket PATH] [--allowed-origin HTTPS_ORIGIN]... [--no-open] [--json]
+  pulld ui [--repo OWNER/NAME] [--bot-name NAME] [--port N] [--socket PATH] [--allowed-origin HTTPS_ORIGIN]... [--no-open] [--json]
   pulld relay deploy [--name NAME] [--owners LOGIN,...] [--repos OWNER/REPO,...] [--dir PATH] [--dry-run] [--json]
-  pulld service <install|status|restart|logs|uninstall> [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--dry-run] [--force] [--json]
+  pulld service <install|status|restart|logs|uninstall> [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--from-source] [--dry-run] [--force] [--json]
   pulld monitors run [--repo owner/repo]... [--workflow FILE] [--interval-hours N] [--force] [--dry-run] [--json]
   pulld doctor [--relay URL] [--json]
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--mode review-only|laptop|server] [--include-skills] [--with-workflow] [--profile-only] [--force] [--json]
   pulld onboard <owner/repo> --review-only --dir . [--public-key KEY] [--relay-url URL] [--dry-run] [--json]
-  pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--monitors CSV] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
+  pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--monitors CSV] [--pr-conformance] [--fork-commands] [--mark-sensitive] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
   pulld start [--relay URL] [--token TOKEN] [--secrets-file PATH] [--profile PATH] [--pool NAME] [--concurrency N] [--daemon-id ID] [--socket PATH] [--no-control-socket] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]
   pulld status [--review-budget STARTS] [--socket PATH] [--relay URL] [--token TOKEN] [--json]

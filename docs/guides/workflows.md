@@ -44,8 +44,68 @@ This single caller handles four event groups:
 | --- | --- | --- |
 | `pull_request` | `pr_review` | Reviews same-repo non-draft pull requests and posts a live `Reviewing` placeholder. |
 | `issue_comment` | `issue_comment` | Responds to commands that mention your GitHub App, and to checkbox edits, from authorized users. |
-| `pull_request_review_comment` | `review_comment` | Replies inline inside review threads via `reply_review_comment`. |
+| `pull_request_review_comment` | `review_comment` | Answers a reply in a review thread, and does what it says. See [Reply to a finding](#reply-to-a-finding). |
 | `issues` | `issue_opened` | Triages a new issue when its author is an owner, member or collaborator. Other issues wait for the `pulld:triage` label. `ready` or `pulld:implement` from a maintainer starts an implementation. |
+
+### Reply to a finding
+
+Reply in the thread in your own words. Pulldemon answers in one or two short sentences and says what it did.
+
+| You reply | Pulldemon does this |
+| --- | --- |
+| "We do this on purpose" | Closes the finding on this pull request. For a small remark, it also says what it will leave out on the next ones. |
+| "Not now" | The same. |
+| "Fixed in abc123" | Reads the newest commit. It says "Fixed" and links the changed line, or it says what is still there. |
+| "Why is this a problem?" | Explains it. Nothing closes. |
+| "I don't agree, because ..." | Checks again. It drops the finding, or says once why it keeps it. |
+| "I was wrong, this must be fixed" | Opens the finding again. To open the thread again in GitHub does the same. |
+
+The newest decision counts.
+
+- **A closed problem never merges by itself.** It stops blocking, and that is all. Auto-merge stays off, the label asks a person to look, and the comment keeps a line such as "Closed by octocat, not now: SQL injection in login."
+- **The check follows.** With a GitHub App, the check `pulld / review` turns grey when you close the last blocking problem. Without one, run the failed job again. See [After a complete review](operations.md#after-a-complete-review).
+- **A worse one still counts.** The finding is raised again when it is rated higher, or when a serious one with the same title stands somewhere else in the file.
+- **Only a person who can push can close a finding.** GitHub must confirm that at that moment. On a pull request from a fork, Pulldemon answers and closes nothing. It always says why.
+- **Our reply holds the decision.** Delete it, and the finding counts again. An edited reply counts for nothing.
+- **Only our own answers count.** A decision counts when the bot that reviews now wrote it. After you change that bot, for example from the job token to a GitHub App, close the finding again.
+- **"Fixed" needs a proof.** The file of the finding must hold a line that the last reviewed commit did not have. A repair that only deletes lines waits for the next review.
+
+### Leave out small remarks
+
+A small remark is a smaller problem or an optional note. Each one has a box under it.
+
+- **Leave out remarks like this in this repository:** Tick it under "The getter has no `get` in its name", for example. Pulldemon answers with one comment that says what it will leave out.
+- **Dismiss:** This box stands under serious remarks, remarks about security, and remarks on a pull request from a fork. It counts on that pull request only.
+
+A blocking problem has the box **Dismiss** only when no reply can close it. That is so for a line outside the diff, and on a pull request from a fork.
+
+A reply in a review thread does the same when the thread is about a small remark. The Action opens such threads only with `inlineFollowUps: true` in `.pulld.yaml`. The App does not open them.
+
+**What the next review does:** It still reports the remark, and it decides the result as if nobody had said anything. Then the comment moves the remark into a closed list, "Left out 1 small remark", with a link to where you said it. So a memory can never make a pull request ready.
+
+**How to make it forget:** Delete its comment or its reply. To take the tick away is not enough. An edited comment counts for nothing.
+
+**The limits:**
+
+- A remark is left out only when the reviewer recognizes it and two words of its title match. A remark in other words can come back.
+- Nothing is left out while a problem blocks the merge.
+- One review leaves out 5 remarks at most, and 3 for one memory. When more than 3 seem to fit, all of them show.
+- A phrase that fits many kinds of remarks is refused, such as "missing checks".
+- The label `pulld:memory` marks each pull request that holds a memory. Search for it to see them all. A review reads the 20 of them that changed last, and uses the newest 20 memories.
+- A memory counts only while the person who gave it can push.
+
+| Setup | Can a person teach a small remark? |
+| --- | --- |
+| The workflow above, with the job token or your GitHub App | Yes |
+| Your own relay with the GitHub App | Yes, with the box |
+| `pulld onboard --review-only` | No. Its workflow does not listen to comments, so its reviews show no box. |
+| A pull request from a fork | No. The box says "Dismiss". |
+| A user token as the bot | No. Nobody could tell the words of the bot from the words of that person. |
+| `pulld review` on your machine | No. Its comment shows no box. |
+
+### When the result changes
+
+The review check and the label change with the next review. A push starts one, and so does a comment that asks your GitHub App for a review.
 
 ### Issues and text by people outside the repository
 
@@ -67,8 +127,19 @@ outsideAuthors: # only these logins
 Triage of an outside issue has no write tools. It can post one triage comment and set the matching label.
 
 The same setting covers the title and description of pull requests by bots and outside authors.
-By default, a review reads the changes but leaves that text out. The comment says so under **Review context**. A maintainer can include the text for one pull request by asking your GitHub App for a review in a comment.
-List your own agent here if it opens pull requests and you want the reviewer to read its descriptions.
+By default, a review reads the changes but leaves that text out. The comment says so. A maintainer can include the text for one pull request by asking your GitHub App for a review in a comment.
+Your own agent needs no entry for its pull requests. A review reads the title and description of a pull request by a GitHub App when GitHub shows that the App belongs to:
+
+- The owner of the repository.
+- A person who can push to the repository.
+
+A private App, or an App of a company such as Renovate, needs an entry in `outsideAuthors`.
+An App can copy words by strangers into its pull requests. So these words, and the words that a maintainer asks for, reach only a job that can comment and nothing else:
+
+- A review that can end in a merge does not get them. That is so with `autoMerge: true`, with the label for auto-merge, and when auto-merge is on already.
+- A job that can write does not get them, such as an automatic repair.
+
+When you list an author in `outsideAuthors`, every job gets the title and description of that author. An issue by an App always counts as an issue from outside.
 
 If you use the GitHub App route of a relay instead of a workflow, the same rules apply, with two additions:
 
@@ -123,16 +194,70 @@ Supported `.pulld.yaml` fields:
 | `verify` | In-runner shell command executed inside Bubblewrap when available (falling back to sanitized Bash) before publishing patches. |
 | `allowPushToPrBranch` | Allow verified `propose_patch` fixes to push directly to same-repo pull request branches (`true` or `false`). |
 | `autoRepair` | Automatically hand off blocking pull request findings to a separate Repair run (requires `allowPushToPrBranch: true`, a `verify` command, a same-repo trusted PR, and stays within `policy.repairMaxRounds`). |
-| `autoMerge` | Enable opt-in auto-merge for verified low-risk pull requests (`true` or `false`). |
+| `autoMerge` | Enable opt-in auto-merge for verified low-risk pull requests (`true` or `false`). A smaller problem keeps it off until you fix it or merge yourself. Small remarks and older bugs do not. |
 | `prConformance` | Auto-fix non-conforming pull request titles and descriptions for the repository owner (`true`) or an explicit `{ authors: [...] }` list. |
 | `reviewers` | Specialist review roles (`correctness`, `security`, `regression`, `perf`). |
 | `mergeRisk.sensitivePaths` | Glob patterns that elevate merge risk and require flagship review. |
 | `mergeRisk.ignorePaths` | Glob patterns ignored during merge-risk scoring. The reviewer still reads these files when they fit, after the other files. |
 | `protectedPaths` | Glob patterns that block agent patch proposals. |
+| `optionalChecks` | Exact names of checks that you do not wait for, such as a preview. See [Checks that do not count](#checks-that-do-not-count). |
+| `gate.skipProseOnly` | Set `true` to start no review when [only documentation changes](../review-a-pull-request.md#skip-changes-to-documentation). In a subfolder, it counts for the files in it. Defaults to `false`. |
 | `labels` | Repository label names for `ready`, `spec`, and `needsInfo`. |
+| `allowSkipReview` | Set `false` to review every pull request, also when its author writes [`[skip review]`](../review-a-pull-request.md#skip-the-review-of-one-pull-request). In a subfolder, `false` counts for the files in it. Defaults to `true`. |
 | `outsideAuthors` | Whose text may reach the agent besides owners, members and collaborators: `true` for everybody, or a list of logins. Defaults to nobody. Scheduled jobs can still look up any issue or pull request with their read tools. |
 
+If the file has a setting that Pulldemon does not know, the review still runs. The log of the run and `npx pulldemon doctor` name it.
+
 See [examples/presets/](../../examples/presets/) for starter `.pulld.yaml` files.
+
+### Checks that do not count
+
+A red or unfinished check normally keeps a review from being green. List the checks that you do not wait for:
+
+```yaml
+optionalChecks:
+  - Vercel
+```
+
+- The first line of the review, our check and the label no longer wait for them. The comment still names each one that did not pass.
+- They still block auto-merge.
+- A check that GitHub requires always counts, also when it is in the list.
+- A name must match exactly. Only the `.pulld.yaml` in the root folder can set the list.
+
+### What setup asks
+
+Run setup from your checkout. In a terminal, it shows two things on one screen, and then asks at most two questions.
+
+```bash
+npx pulldemon onboard owner/repo --relay-url <url> --dir .
+```
+
+**How the repository merges.** Setup reads the last 60 merges with your own `gh` login, in about six requests.
+It shows how often and how fast you merge, which checks were green, and who approved. A habit needs 20 cases, and it must also hold in the newest merges.
+
+| Question | Default | What a yes writes |
+| --- | --- | --- |
+| Stop waiting for a check? | No | [`optionalChecks`](#checks-that-do-not-count). Setup asks only about a check that is often red or unfinished at a merge, and that GitHub does not require. |
+| Mark the costly files as sensitive? | Yes | `mergeRisk.sensitivePaths`. See [Mark costly files](#mark-costly-files). |
+
+- Setup never offers to turn auto-merge on, or to make a rule weaker in another way.
+- **Without a terminal, in CI or with `--dry-run`**, it asks nothing, reads no merges and says so.
+- **If you have a `.pulld.yaml`**, it leaves the file alone and prints the lines for you to add. Only `--force` replaces the file, with all settings in it.
+- **With `--review-only`**, it shows the same facts and asks nothing, because that setup writes no `.pulld.yaml`.
+
+### Mark costly files
+
+Setup also looks for files that are costly to get wrong and that Pulldemon does not mark already.
+It reads only the names of the files that Git tracks. It looks for login and secrets, payment, release scripts and database changes.
+For a yes without a question, add `--mark-sensitive`.
+
+If a change touches a marked file, its review is never green and never turns on auto-merge.
+Auto-merge that is on already stays on.
+With `frugal` and `rapid`, a marked file also gets the `flagship` model. With the `security` reviewer, it also gets the security review.
+
+With review-only setup, a review is never green and never merges. There, a mark only names the file as a reason to look.
+
+A name does not show everything. Remove a path that is not costly, and add your own.
 
 ## Select a preset (`pulld/presets`)
 
@@ -143,9 +268,13 @@ Use one of four built-in presets in `.pulld.yaml` or programmatically through `p
 | `strict` | Maximum safety | `correctness`, `security`, `regression` | `flagship` |
 | `balanced` | Speed and safety | `correctness` | `flagship` (`standard` stage 1) |
 | `frugal` | Minimum token cost | `correctness` | `standard` (`fast` stage 1) |
-| `rapid` | Maximum ship speed | `correctness` | `fast` |
+| `rapid` | Maximum ship speed | `correctness` | `standard` (`fast` stage 1) |
 
 High-risk changes (sensitive paths, external forks, or low ease scores) always elevate to the `flagship` model tier.
+Stage 1 is a change without production code, such as documentation or tests alone.
+
+With Claude, `flagship` is the newest Opus, `standard` the newest Sonnet and `fast` the newest Haiku that your Claude Code knows. So update Claude Code to get a new one.
+The comment names the model that answered. To stay on one version, name it in the `model` input of the workflow.
 
 ```ts
 import { resolveReviewPolicy } from 'pulldemon/presets'

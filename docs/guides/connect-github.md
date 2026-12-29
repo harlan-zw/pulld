@@ -4,7 +4,7 @@ Get a review on every pull request, posted by GitHub Actions and written by the 
 
 [Review a local change](../first-review.md) first, so that you know your provider works.
 
-Reviews and the background service do not work on a Mac yet. The [Claude Code plugin](../claude-code-plugin.md) does.
+On a Mac, the background service cannot use a Claude login, Codex or Antigravity. It needs OpenCode with an API key, or a model on your machine. We have not tested this service on a Mac.
 
 For automatic reviews, use a public repository you own personally.
 Run these commands from its checkout with the same provider settings as your local review.
@@ -32,6 +32,8 @@ For the full workflow, use `init --with-workflow` instead.
 
 ## 2. Start the service
 
+The service needs an API key or a model on your machine. In its default sandbox, it cannot use your Claude or ChatGPT login.
+
 Add your provider settings to `~/.config/pulld/daemon.env` before installing the service.
 Keep the existing login entries and file permissions (`0600`).
 Use plain `KEY=VALUE` lines without `export`. For the Ollama example, add these lines with your model name.
@@ -42,6 +44,7 @@ PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
 Install Pulldemon first, so that the service has a fixed copy.
+If npm stops with `EACCES`, follow [npm's own guide](https://docs.npmjs.com/resolving-eacces-permissions-errors-when-installing-packages-globally).
 
 ```bash
 npm install --global pulldemon
@@ -49,9 +52,29 @@ pulldemon service install
 pulldemon status
 ```
 
+If npm says `EACCES`, run these instead:
+
+```bash
+npm install --global --prefix ~/.local pulldemon
+~/.local/bin/pulldemon service install
+```
+
 Check that the daemon connects to the relay and your provider is ready.
 The service uses `systemd --user` on Linux.
 Keep this machine and your provider online for automatic reviews.
+
+### If you set up the service earlier
+
+An older service can start a copy from npx or from a project. Check yours:
+
+```bash
+npx pulldemon@latest doctor
+```
+
+If `doctor` names the background service, run the commands that it prints. They keep your settings in `~/.config/pulld`.
+
+- A service from npx keeps running, until npm cleans its cache.
+- A service from a project stops at its next start.
 
 ## 3. Preview and apply the workflow
 
@@ -64,6 +87,10 @@ npx pulldemon onboard owner/repo --review-only --dir . --dry-run
 Check the repository name, relay URL and public key.
 Applying the plan sets the `PULLD_RELAY_URL` and `PULLD_PUBLIC_KEY` repository variables.
 It writes one local workflow. It stops if a different workflow already exists at that path.
+
+Both commands list files that look costly to get wrong, such as login or payment code.
+In a terminal, the second command also reads your last 60 merges and shows how you merge.
+This setup writes no `.pulld.yaml`, so it only prints what it found. Read [what setup asks](workflows.md#what-setup-asks).
 
 ```bash
 npx pulldemon onboard owner/repo --review-only --dir .
@@ -99,11 +126,12 @@ The full workflow can label open, non-draft pull requests when it has write acce
 
 | Label | Meaning |
 | --- | --- |
-| `pulld:ready` | Pulldemon marked the current commit Ready and CI passed. |
-| `pulld:needs-review` | Pulldemon marked the change Review or Delicate, or could not confirm that CI passed. |
+| `pulld:ready` | No problem is left, nothing asks a person to look, and CI passed. |
+| `pulld:needs-review` | A person must look first, or Pulldemon could not confirm that CI passed. The comment says why. |
 | `pulld:blocked` | Pulldemon found a blocker, recommended dismissal or saw a failed check. |
 | `pulld:working` | Pulldemon is reviewing, repairing or waiting for CI. |
 
+The label, the check and the first line of the comment say the same.
 Filter the list with `is:pr is:open label:"pulld:ready"`.
 If you enable fork reviews separately, `pulld:review` requests a review.
 Status labels never request a merge.
@@ -147,6 +175,19 @@ If GitHub limits read access, Pulldemon reports what it could verify.
 When a separate GitHub App publishes reviews, the shared workflow uses `PULLD_REVIEW_APP_ID` to identify its comments.
 
 Use `@your-app configuration` for repository settings. On an issue, `@your-app status` still shows settings.
+
+## Update your service copy
+
+The service keeps its copy until you update it. Run both commands for each update:
+
+```bash
+npm install --global pulldemon@latest
+pulldemon service install --force
+```
+
+The second command writes a new service file and restarts the service. Add the options that you used the first time, such as `--with-catchup`.
+
+For the first day after a release, pnpm 11 and newer can install an older version. To get the new one at once, name it: `pnpm add --global pulldemon@0.29.0`.
 
 ## Next steps
 
