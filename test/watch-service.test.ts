@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { installWatchService, isWatchServiceInstalled, uninstallWatchService } from '../src/watch/service.ts'
+import { installWatchService, isWatchServiceInstalled, uninstallWatchService, watchLogCommand } from '../src/watch/service.ts'
 
 let home: string
 let ran: string[]
@@ -116,6 +116,24 @@ describe('pulldemon watch --install on Linux', () => {
     expect(await uninstallWatchService(options('linux'))).toMatchObject({ _tag: 'Err' })
     expect(existsSync(unit())).toBe(true)
   })
+
+  it('restores the previous service file and restarts it when a reinstall fails', async () => {
+    await installWatchService(options('linux'))
+    const previous = readFileSync(unit(), 'utf8')
+    let failedOnce = false
+    const flaky: ServiceExecFn = async (command, args) => {
+      const line = [command, ...args].join(' ')
+      ran.push(line)
+      if (line === 'systemctl --user restart pulldemon-watch.service' && !failedOnce) {
+        failedOnce = true
+        return { exitCode: 1, stdout: '', stderr: 'Start failed' }
+      }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+    expect(await installWatchService(options('linux', { exec: flaky, env: { HOME: home, PATH: '/custom/bin', USER: 'ana' } }))).toMatchObject({ _tag: 'Err' })
+    expect(readFileSync(unit(), 'utf8')).toBe(previous)
+    expect(ran.at(-1)).toBe('systemctl --user restart pulldemon-watch.service')
+  })
 })
 
 describe('pulldemon watch --install on macOS', () => {
@@ -152,6 +170,24 @@ describe('pulldemon watch --install on macOS', () => {
     await installWatchService(options('darwin'))
     expect(await uninstallWatchService(options('darwin'))).toEqual({ _tag: 'Ok', value: { removed: true } })
     expect(existsSync(plist())).toBe(false)
+  })
+
+  it('removes the plist when launchd reports the job is already unloaded', async () => {
+    await installWatchService(options('darwin'))
+    answers['launchctl bootout gui/501/dev.pulld.watch'] = { exitCode: 3, stderr: 'Boot-out failed: 3: No such process' }
+    expect(await uninstallWatchService(options('darwin'))).toEqual({ _tag: 'Ok', value: { removed: true } })
+    expect(existsSync(plist())).toBe(false)
+  })
+
+  it('keeps the plist when launchd refuses to unload the agent', async () => {
+    await installWatchService(options('darwin'))
+    answers['launchctl bootout gui/501/dev.pulld.watch'] = { exitCode: 1, stderr: 'Operation not permitted' }
+    expect(await uninstallWatchService(options('darwin'))).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('Operation not permitted') } })
+    expect(existsSync(plist())).toBe(true)
+  })
+
+  it('quotes macOS log paths that contain spaces', () => {
+    expect(watchLogCommand(options('darwin', { env: { HOME: '/Users/Ana Silva' } }))).toBe('tail -n 50 \'/Users/Ana Silva/Library/Logs/pulld/watch.log\'')
   })
 })
 

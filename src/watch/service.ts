@@ -1,6 +1,6 @@
 import type { ServiceExecFn } from '../service.ts'
 import type { Result, TaskFailure } from '../types.ts'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -50,10 +50,12 @@ export interface InstalledWatchService {
   lingerCommand?: string
 }
 
-interface Command { command: string, args: string[], mayFail?: boolean }
+interface Command { command: string, args: string[], mayFail?: boolean, ignoreIfNotLoaded?: boolean }
 interface Plan { unitPath: string, start: Command[], stop: Command[], afterRemoval: Command[] }
 
 const show = ({ command, args }: Command): string => [command, ...args].join(' ')
+const quoteShellArg = (value: string): string => /^[\w./:-]+$/.test(value) ? value : `'${value.replaceAll('\'', '\'\\\'\'')}'`
+const isLaunchdNotLoaded = (exitCode: number, reason: string): boolean => exitCode === 3 || exitCode === 113 || /no such process|could not find service/i.test(reason)
 
 function readHome(env: NodeJS.ProcessEnv): string {
   return env.HOME?.trim() || homedir()
@@ -75,8 +77,8 @@ function plan({ platform = process.platform, env = process.env, uid }: WatchServ
   if (platform === 'darwin') {
     const domain = `gui/${resolveUserUid(uid)}`
     const unitPath = join(home, 'Library', 'LaunchAgents', `${LABEL}.plist`)
-    // bootout fails when the agent does not run, and that is the state that we want.
-    const stop: Command = { command: 'launchctl', args: ['bootout', `${domain}/${LABEL}`], mayFail: true }
+    // bootout returns exit 3 or 113 when the agent is not loaded; any other failure must stay visible.
+    const stop: Command = { command: 'launchctl', args: ['bootout', `${domain}/${LABEL}`], ignoreIfNotLoaded: true }
     return ok({ unitPath, start: [stop, { command: 'launchctl', args: ['bootstrap', domain, unitPath] }], stop: [stop], afterRemoval: [] })
   }
   return err({ _tag: 'Configuration', message: 'Background reviews work on Linux, WSL2 and macOS. Keep a terminal open instead: npx pulldemon watch' })
@@ -173,7 +175,7 @@ const watchLogPath = (env: NodeJS.ProcessEnv): string => join(readHome(env), 'Li
 
 /** The command that shows the log of the background service. */
 export function watchLogCommand({ platform = process.platform, env = process.env }: WatchServiceOptions): string {
-  return platform === 'darwin' ? `tail -n 50 ${watchLogPath(env)}` : `journalctl --user -u ${UNIT} -n 50`
+  return platform === 'darwin' ? `tail -n 50 ${quoteShellArg(watchLogPath(env))}` : `journalctl --user -u ${UNIT} -n 50`
 }
 
 async function run(commands: Command[], { exec = defaultServiceExec, retryMs = 1000 }: WatchServiceOptions): Promise<Result<undefined, TaskFailure>> {
@@ -181,13 +183,13 @@ async function run(commands: Command[], { exec = defaultServiceExec, retryMs = 1
     const tries = command.args[0] === 'bootstrap' ? BOOTSTRAP_TRIES : 1
     for (let attempt = 1; ; attempt++) {
       const answer = await exec(command.command, command.args).catch((error: Error) => ({ exitCode: 1, stdout: '', stderr: error.message }))
-      if (answer.exitCode === 0 || command.mayFail)
+      const reason = (answer.stderr || answer.stdout).trim() || `exit code ${answer.exitCode}`
+      if (answer.exitCode === 0 || command.mayFail || (command.ignoreIfNotLoaded && isLaunchdNotLoaded(answer.exitCode, reason)))
         break
       if (attempt < tries) {
         await wait(retryMs)
         continue
       }
-      const reason = (answer.stderr || answer.stdout).trim() || `exit code ${answer.exitCode}`
       return err(/connect to bus|not been booted with systemd|ENOENT/.test(reason)
         ? { _tag: 'Configuration', message: 'This system does not run background services for your user. Keep a terminal open instead: npx pulldemon watch' }
         : { _tag: 'Permanent', message: `${show(command)} failed: ${reason}` })
@@ -211,6 +213,7 @@ export async function installWatchService(options: WatchServiceOptions = {}): Pr
     return ok(result)
 
   const isNew = !existsSync(unitPath)
+  const previousContent = isNew ? undefined : readFileSync(unitPath, 'utf8')
   mkdirSync(dirname(unitPath), { recursive: true })
   if (platform === 'darwin')
     mkdirSync(dirname(watchLogPath(env)), { recursive: true, mode: 0o700 })
@@ -218,8 +221,13 @@ export async function installWatchService(options: WatchServiceOptions = {}): Pr
   const started = await run(start, options)
   if (started._tag === 'Err') {
     if (isNew) {
-      await run(planned.value.stop, options)
-      rmSync(unitPath, { force: true })
+      const cleanup = await run(planned.value.stop, options)
+      if (cleanup._tag === 'Ok' || started.error._tag === 'Configuration')
+        rmSync(unitPath, { force: true })
+    }
+    else if (previousContent !== undefined) {
+      writeFileSync(unitPath, previousContent, { mode: 0o644 })
+      await run(start, options)
     }
     return started
   }
