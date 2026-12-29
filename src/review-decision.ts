@@ -125,10 +125,7 @@ export function selectOverview<T extends Overview>(comments: readonly T[], revis
   const combined = primary && combineHistory(primary, remembered, raised)
   // The failed check and the blocker can come from different comments.
   const previous = combined && failedPartial && revision.headSha ? { ...combined, failedCommit: revision.headSha } : combined
-  // An older completed review does not compete with the current one. A retry
-  // can quote an older SHA while describing work on the current change.
-  const onlyCurrent = selected?.current && candidates.every(item => item === selected || (item.full && item.head !== revision.headSha))
-  return { selected: selected?.comment, onlyCurrent, conflict, failedPartial, blocker, history, previous }
+  return { selected: selected?.comment, current: selected?.current, conflict, failedPartial, blocker, history, previous }
 }
 
 export function reviewComments(comments: readonly unknown[], number: number, trust: TrustedStateAuthorOptions) {

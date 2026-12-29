@@ -4,8 +4,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { renderCanonicalReviewComment } from '../src/review-format.ts'
 import { TWO_PASSES } from './fixtures/pull-request.ts'
-import { finding, JOB_TOKEN, ROUTES, SECOND, threadGitHub } from './fixtures/thread-github.ts'
+import { finding, FIRST, JOB_TOKEN, ROUTES, SECOND, threadGitHub } from './fixtures/thread-github.ts'
 
 const fees = finding('Fees are wrong')
 const loop = finding('Loop never stops', { path: 'src/b.ts' })
@@ -42,12 +43,24 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
       expect(github.state.jobFails).toBe(true)
   })
 
-  it('releases the check after closing the last problem despite a stale duplicate', async () => {
+  it.each([
+    ['a different head', 'd'.repeat(40), 'b'.repeat(40), [], 'grey'],
+    ['a different base', FIRST, 'e'.repeat(40), [], 'grey'],
+    ['an earlier blocker without a thread', 'd'.repeat(40), 'b'.repeat(40), [loop], 'red'],
+    ['a blocker on the old base', FIRST, 'e'.repeat(40), [loop], 'red'],
+    ['a second copy of the dismissed problem', 'd'.repeat(40), 'b'.repeat(40), [fees], 'grey'],
+  ] as const)('checks for unresolved findings after dismissal with %s', async (_, head, base, findings, color) => {
     const { github, thread } = await start()
-    const old = (await start({ findings: [] })).github.overview().replace(github.state.head, 'd'.repeat(40))
-    github.note(old)
+    github.note(renderCanonicalReviewComment({
+      repository: 'acme/app',
+      prNumber: 7,
+      headSha: head,
+      baseRef: 'main',
+      reviewedBaseSha: base,
+      findings: [...findings],
+    }))
     await github.reply(thread, 'On purpose.', { decision: 'on purpose' })
-    expect(shown(github).color).toBe('grey')
+    expect(shown(github).color).toBe(color)
   })
 
   it.each(['stale', 'conflicting'])('keeps the check red when a second overview is %s and a problem remains', async (kind) => {
