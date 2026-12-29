@@ -90,15 +90,18 @@ export async function refreshReviewLabel(
   const revision = { headSha, baseRef: base.ref, baseSha: base.sha }
   const readReviews = async () => {
     const comments = await inspectBotPrComments(repoPath, prNumber, trust, github, revision)
-    return comments._tag === 'Ok' && !comments.value.truncated ? comments.value : undefined
+    if (comments._tag === 'Err' || comments.value.truncated)
+      return
+    const { overview, conflict, failedPartial } = comments.value
+    return { overview, withdrawReady: conflict || failedPartial }
   }
   const reviews = await readReviews()
   const overview = reviews?.overview
   const unverified = () => skip(`No verified review matches the current head and base of PR #${prNumber}.`)
   if (!overview)
     return unverified()
-  // A conflict concerns this revision even if a retry now heads the comment list.
-  if (reviews.conflict) {
+  // A failure can concern this revision even if a retry now heads the comment list.
+  if (reviews.withdrawReady) {
     if (previous !== 'pulld:ready')
       return unverified()
   }
@@ -131,10 +134,10 @@ export async function refreshReviewLabel(
     optionalChecks: policy.value.optionalChecks,
     refresh: { previous, mergeSha, body: overview.body },
   })
-  // Reading the base policy takes time. Confirm the disagreement before withdrawing Ready.
-  if (reviews.conflict && !(await readReviews())?.conflict)
+  // Reading the base policy takes time. Confirm the evidence before withdrawing Ready.
+  if (reviews.withdrawReady && !(await readReviews())?.withdrawReady)
     return unverified()
-  const failure = reviews.conflict
+  const failure = reviews.withdrawReady
     ? await labels.set('pulld:needs-review')
     : await labels.settle(overview.id)
   if (failure)

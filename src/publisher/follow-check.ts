@@ -46,24 +46,27 @@ export async function followOpenProblems({ github, graphql, appAuth, repoPath, o
     return ok(undefined)
 
   const [comment, threads] = await Promise.all([readEarlierComment(github, repoPath, prNumber, trustOptions), readReviewThreads(graphql, { owner, name, number: prNumber })])
-  if (!comment || !threads)
+  // A trusted thread can prove a blocker reopened. Clearing one requires the whole history.
+  if (!threads || (!comment && !isOpenedAgain))
     return err({ _tag: 'Transient', message: 'GitHub did not show the last review, so the review check stays as it is.' })
   // A second overview can hold an open problem without a thread. Only a
   // fresh review can reconcile it. Actions can omit the policy base SHA.
-  const entries = reviewComments(comment.own, prNumber, trustOptions)
+  const comments = comment?.own ?? []
+  const body = comment?.body ?? ''
+  const entries = reviewComments(comments, prNumber, trustOptions)
   const base = githubObject(githubObject(pull.value.data)?.base)
-  const baseSha = extractReviewedBaseSha(comment.body ?? '')
+  const baseSha = extractReviewedBaseSha(body)
   const { current } = selectOverview(entries, { headSha, baseRef: String(base?.ref ?? ''), baseSha })
-  const attempt = readReviewResult(comment.body ?? '')
+  const attempt = readReviewResult(body)
   const skipped = attempt?.result === 'skipped' && attempt.skippedCommit === headSha
   if (!isOpenedAgain && (entries.length !== 1 || (!current && !skipped) || !base?.ref || (baseSha && baseSha !== base.sha)))
     return ok(undefined)
-  const review = readFinishedReview(comment.body ?? '')
+  const review = readFinishedReview(body)
   // Only our comment knows each problem. Without it, a problem without a thread can still be open.
   if (!review && !isOpenedAgain)
     return ok(undefined)
   // A check that is red with nothing closed is red for a reason that we do not see here.
-  const dismissed = new Set(readClosed({ threads, comments: comment.own, trustOptions }).map(({ id }) => id))
+  const dismissed = new Set(readClosed({ threads, comments, trustOptions }).map(({ id }) => id))
   if (dismissed.size === 0 && !isOpenedAgain)
     return ok(undefined)
   const openBlocker = hasOpenBlocker({ review, ...recallProblems({ review, threads, trustOptions }), dismissed })

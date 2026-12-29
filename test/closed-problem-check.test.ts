@@ -117,6 +117,17 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
     expect(shown(github).color).toBe('red')
   })
 
+  it('stops auto-merge for a reopened blocker even when the issue comments are truncated', async () => {
+    const { github, thread } = await start()
+    await github.reply(thread, 'On purpose.', { decision: 'on purpose' })
+    github.state.autoMerge = true
+    github.state.before = call => call === 'GET /issues/7/comments'
+      ? Response.json([], { headers: { link: '<https://api.github.com/repos/acme/app/issues/7/comments?page=2>; rel="next"' } })
+      : undefined
+    await github.reply(thread, 'I was wrong.', { decision: 'open again' })
+    expect({ color: shown(github).color, autoMerge: github.state.autoMerge }).toEqual({ color: 'red', autoMerge: false })
+  })
+
   it('stays red for a person who cannot push', async () => {
     const { github, thread } = await start()
     await github.reply(thread, 'on purpose', { decision: 'on purpose' }, { login: 'reader', association: 'COLLABORATOR' })

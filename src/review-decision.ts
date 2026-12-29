@@ -99,6 +99,9 @@ export function selectOverview<T extends Overview>(comments: readonly T[], revis
     return index < completedIndex || blocksMerge(item.finished)
   })
   const selected = attempts[0] ?? completed
+  // Partial reviews identify a failed check by commit, without certifying the revision.
+  const failedPartial = attempts.some(item => item.result?.partial && item.result.failedCommit
+    && item.result.failedCommit === revision.headSha && (!item.baseRef || !revision.baseRef || item.baseRef === revision.baseRef))
   // A push invalidates readiness but leaves the last revision’s open problems.
   const prior = !verified && completed
     ? candidates.filter(item => item.full && item.head === completed.head
@@ -119,7 +122,7 @@ export function selectOverview<T extends Overview>(comments: readonly T[], revis
   const previous = blocking?.finished
     ? combineHistory(blocking.finished, remembered, raised)
     : selected?.finished
-  return { selected: selected?.comment, current: selected?.current, conflict, blocker, history, previous }
+  return { selected: selected?.comment, current: selected?.current, conflict, failedPartial, blocker, history, previous }
 }
 
 export function reviewComments(comments: readonly unknown[], number: number, trust: TrustedStateAuthorOptions) {

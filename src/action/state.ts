@@ -552,13 +552,14 @@ export async function inspectBotPrComments(
   )
   if (listedRes._tag === 'Err')
     return listedRes
-  const { selected, conflict, blocker, history, previous } = selectOverview(reviewComments(own, prNumber, trustOptions), revision)
+  const { selected, conflict, failedPartial, blocker, history, previous } = selectOverview(reviewComments(own, prNumber, trustOptions), revision)
   return ok({
     overview: selected ?? null,
     blocker,
     history,
     previous,
     conflict,
+    failedPartial,
     own,
     truncated: listedRes.value.truncated,
   })
