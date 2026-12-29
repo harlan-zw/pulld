@@ -170,6 +170,15 @@ it('does not infer readiness from a headline without a stored result', () => {
   expect(resolvePullRequestReview({ ...input, comments: [{ ...ready, body }] })).toMatchObject({ status: 'incomplete' })
 })
 
+it('prefers stored evidence over a matching headline-only duplicate', () => {
+  const words = { ...comment('ready', 5), body: ready.body.replace(/<!-- pulld:result:.*$/, '🟢 **Ready**') }
+  expect(resolvePullRequestReview({ ...input, comments: [words, ready] })).toMatchObject({
+    status: 'completed',
+    verdict: 'ready',
+    commentId: ready.id,
+  })
+})
+
 it('requires all comment pages', () => {
   expect(resolvePullRequestReview({ ...input, complete: false, comments: [ready] })).toMatchObject({ status: 'unverified' })
 })

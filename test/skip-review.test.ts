@@ -105,6 +105,24 @@ describe('a pull request whose author asks for no review', () => {
     expect(again).toMatchObject({ started: 0, check: 'failure', jobFails: true, labels: ['pulld:blocked'] })
   })
 
+  it.each([true, false])('keeps the failed commit when a retry combines two blockers (direct request: %s)', async (direct) => {
+    const otherOverview = renderCanonicalReviewComment({
+      repository: 'acme/app',
+      prNumber: 7,
+      headSha: HEAD,
+      baseRef: 'main',
+      findings: [],
+      changesRequested: direct,
+      partial: {
+        reason: 'The review stopped early.',
+        failedCommit: HEAD,
+        ...(!direct ? { previousReview: { result: 'blocked', problems: [] } } : {}),
+      },
+    })
+    const seen = await run({ earlier: { commit: OLD, blocks: true }, otherOverview })
+    expect(readReviewResult(seen.comment)?.previous).toMatchObject({ result: 'blocked', failedCommit: HEAD })
+  })
+
   it('keeps a separate request across a dismissal and two skipped reviews', async () => {
     const earlier = { commit: OLD, blocks: true }
     const dismissed = findingFingerprint(finding('Login check is skipped'))

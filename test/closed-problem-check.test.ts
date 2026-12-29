@@ -42,6 +42,14 @@ describe.each(ROUTES)('the check after a problem (%s)', (route: Route) => {
       expect(github.state.jobFails).toBe(true)
   })
 
+  it('releases the check after closing the last problem despite a stale duplicate', async () => {
+    const { github, thread } = await start()
+    const old = (await start({ findings: [] })).github.overview().replace(github.state.head, 'd'.repeat(40))
+    github.note(old)
+    await github.reply(thread, 'On purpose.', { decision: 'on purpose' })
+    expect(shown(github).color).toBe('grey')
+  })
+
   it.each(['stale', 'conflicting'])('keeps the check red when a second overview is %s and a problem remains', async (kind) => {
     const github = threadGitHub(route)
     github.state.changed = ['src/a.ts', 'src/b.ts', 'test/a.test.ts']

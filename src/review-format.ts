@@ -934,7 +934,12 @@ export function readFinishedReview(overviewBody: string): ReviewResult | undefin
   // A partial review counts again what is lost, and it can find a problem in its thread.
   const { lostBlockers: before = 0, ...finished } = previous
   const lostBlockers = review.lostBlockers ?? before
-  return { ...finished, problems: [...review.problems, ...previous.problems.filter(problem => !known.has(problem.id))], ...(lostBlockers > 0 ? { lostBlockers } : {}) }
+  return {
+    ...finished,
+    problems: [...review.problems, ...previous.problems.filter(problem => !known.has(problem.id))],
+    ...(review.failedCommit ? { failedCommit: review.failedCommit } : {}),
+    ...(lostBlockers > 0 ? { lostBlockers } : {}),
+  }
 }
 
 /** Extracts all finding fingerprints embedded in a comment body. */

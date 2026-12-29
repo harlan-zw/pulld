@@ -211,6 +211,13 @@ describe('the report of one pull request', () => {
     expect(report({ comments: [old, current] }).answer).toBe('No problems found.')
   })
 
+  it('keeps verified fixes in a report while another comment shows a retry', () => {
+    const completed = reviewBody({ result: 'ready', problems: [problem('a', { state: 'fixed', commit: HEAD, proofLine: 40 })] }, { text: words('clean') })
+    const retry = reviewBody({ result: 'reviewing', problems: [] }, { text: words('reviewing') })
+    const built = report({ comments: [comment({ body: completed }), comment({ body: retry, updatedAt: NOW })] })
+    expect(titles(built, 'fixed')).toEqual(['Problem a'])
+  })
+
   it('shows both blockers during a retry that remembers another problem', () => {
     const retry = reviewBody({ result: 'reviewing', problems: [], previous: { result: 'blocked', problems: [problem('b')] } }, { text: words('reviewing') })
     const built = report({ comments: [comment({ body: reviewBody() }), comment({ body: retry, updatedAt: NOW })] })

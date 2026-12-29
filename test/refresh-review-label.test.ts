@@ -91,8 +91,12 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
           baseRef: base.ref,
           reviewedBaseSha: base.sha,
           findings: [],
-          changesRequested: true,
-          partial: { reason: 'The review stopped early.', failedCommit: scenario.endsWith('old head') ? mergeSha : headSha },
+          changesRequested: !scenario.includes('retained'),
+          partial: {
+            reason: 'The review stopped early.',
+            failedCommit: scenario.endsWith('old head') ? mergeSha : headSha,
+            ...(scenario.includes('retained') ? { previousReview: { result: 'blocked', problems: [] } } : {}),
+          },
         })
         const body = scenario.includes('retry')
           ? renderWorkingStatusComment({ prNumber: pr.number, headSha, lastReviewedSha: headSha, previousReview: readFinishedReview(partial)! })
@@ -161,7 +165,7 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
 }
 
 describe('review label refresh after CI', () => {
-  it.each(['reviews disagree', 'partial blocker', 'partial blocker during retry'])('withdraws Ready for the current revision with %s', async (scenario) => {
+  it.each(['reviews disagree', 'partial blocker', 'partial blocker during retry', 'partial blocker retained during retry'])('withdraws Ready for the current revision with %s', async (scenario) => {
     const { labels } = await refresh(scenario, 'pulld:ready')
     expect(labels).toEqual(new Set(['bug', 'pulld:review', 'pulld:needs-review']))
   })
@@ -172,6 +176,7 @@ describe('review label refresh after CI', () => {
     ['reviews disagree', 'pulld:blocked'],
     ['partial blocker on an old head', 'pulld:ready'],
     ['partial blocker during retry on an old head', 'pulld:ready'],
+    ['partial blocker retained during retry on an old head', 'pulld:ready'],
   ] as const)('keeps the current labels when %s with %s', async (scenario, initial) => {
     expect((await refresh(scenario, initial)).writes).toEqual([])
   })

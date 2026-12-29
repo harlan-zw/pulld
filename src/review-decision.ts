@@ -83,7 +83,9 @@ export function selectOverview<T extends Overview>(comments: readonly T[], revis
 
   const current = candidates.filter(item => item.current)
   const conflict = new Set(current.map(item => item.result?.result)).size > 1
-  const verified = current.find(item => blocksMerge(item.result)) ?? current[0]
+  const verified = current.find(item => blocksMerge(item.result))
+    ?? current.find(item => readResultMarker(item.comment.body))
+    ?? current[0]
   // GitHub timestamps have second precision. A retry can retain the last
   // reviewed SHA, but only another completed review can clear a blocker.
   const completed = verified ?? candidates.find(item => item.full)
@@ -119,10 +121,14 @@ export function selectOverview<T extends Overview>(comments: readonly T[], revis
     : [])
   const remembered = evidence.flatMap(item =>
     item.finished && (item.full || item.result?.partial || item === selected || blocksMerge(item.finished)) ? [item.finished] : [])
-  const previous = blocking?.finished
-    ? combineHistory(blocking.finished, remembered, raised)
-    : selected?.finished
-  return { selected: selected?.comment, current: selected?.current, conflict, failedPartial, blocker, history, previous }
+  const primary = blocking?.finished ?? selected?.finished ?? completed?.finished
+  const combined = primary && combineHistory(primary, remembered, raised)
+  // The failed check and the blocker can come from different comments.
+  const previous = combined && failedPartial && revision.headSha ? { ...combined, failedCommit: revision.headSha } : combined
+  // An older completed review does not compete with the current one. A retry
+  // can quote an older SHA while describing work on the current change.
+  const onlyCurrent = selected?.current && candidates.every(item => item === selected || (item.full && item.head !== revision.headSha))
+  return { selected: selected?.comment, onlyCurrent, conflict, failedPartial, blocker, history, previous }
 }
 
 export function reviewComments(comments: readonly unknown[], number: number, trust: TrustedStateAuthorOptions) {

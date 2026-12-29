@@ -49,17 +49,17 @@ export async function followOpenProblems({ github, graphql, appAuth, repoPath, o
   // A trusted thread can prove a blocker reopened. Clearing one requires the whole history.
   if (!threads || (!comment && !isOpenedAgain))
     return err({ _tag: 'Transient', message: 'GitHub did not show the last review, so the review check stays as it is.' })
-  // A second overview can hold an open problem without a thread. Only a
-  // fresh review can reconcile it. Actions can omit the policy base SHA.
+  // A second current overview can hold an open problem without a thread.
+  // Actions can omit the policy base SHA. Check it whenever it is present.
   const comments = comment?.own ?? []
-  const body = comment?.body ?? ''
   const entries = reviewComments(comments, prNumber, trustOptions)
   const base = githubObject(githubObject(pull.value.data)?.base)
+  const { selected, onlyCurrent } = selectOverview(entries, { headSha, baseRef: String(base?.ref ?? '') })
+  const body = selected?.body ?? ''
   const baseSha = extractReviewedBaseSha(body)
-  const { current } = selectOverview(entries, { headSha, baseRef: String(base?.ref ?? ''), baseSha })
   const attempt = readReviewResult(body)
-  const skipped = attempt?.result === 'skipped' && attempt.skippedCommit === headSha
-  if (!isOpenedAgain && (entries.length !== 1 || (!current && !skipped) || !base?.ref || (baseSha && baseSha !== base.sha)))
+  const skipped = entries.length === 1 && attempt?.result === 'skipped' && attempt.skippedCommit === headSha
+  if (!isOpenedAgain && ((!onlyCurrent && !skipped) || !base?.ref || (baseSha && baseSha !== base.sha)))
     return ok(undefined)
   const review = readFinishedReview(body)
   // Only our comment knows each problem. Without it, a problem without a thread can still be open.
