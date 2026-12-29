@@ -205,7 +205,7 @@ A run has one ending. The comment, the check, the label, auto-merge, the job and
 | What happened | Check `pulld / review` | Job with a GitHub App | Job without one |
 | --- | --- | --- | --- |
 | No daemon is free or online, or somebody cancelled the run | grey | passes | **fails** |
-| A confirmed [plan limit](#when-the-plan-limit-is-reached), a pause or a daily budget that is used up | grey | passes | passes, with a warning |
+| A confirmed [plan limit](#when-the-plan-limit-is-reached), a pause or a daily budget that is used up or [kept for other changes](#which-review-goes-first) | grey | passes | passes, with a warning |
 | The author asked for no review, or only documentation changed | grey | passes | passes |
 | The pull request is closed, or it has a newer commit | grey | passes | passes |
 | The review failed or could not start | red or grey | **fails** | **fails** |
@@ -443,6 +443,25 @@ Default lane budgets by `pulld init --mode`:
 | `laptop` | `maxConcurrency: 2` | `maxConcurrency: 1`, `maxJobsPerDay: 4`, `minPriorityWhenDegraded: 50` |
 | `server` | `maxConcurrency: 3` | `maxConcurrency: 2`, `maxJobsPerDay: 10`, `minPriorityWhenDegraded: 50` |
 
+### Which review goes first
+
+When reviews wait for a machine, the most important one starts first. `pulld retry` uses the same order.
+
+| Review | Priority | When half of `maxJobsPerDay` is used |
+| --- | --- | --- |
+| A person asked for it | 15 | starts |
+| A problem of an earlier review blocks the merge | 14 | starts |
+| First or second review, and a sensitive or protected file changed | 13 | starts |
+| First or second review, and more than 300 lines changed | 12 | starts |
+| Any other first or second review | 11 | starts |
+| Third or later review of the same pull request | -1 | waits |
+
+- The title and the description of a pull request never change its place. Tests, lockfiles and ignored files do not count as changed lines.
+- For a review that waits, the check is grey and the comment says why. Start the run again to get it on the same day.
+- `maxJobsPerDay` stays the hard limit. A security check is a second job. When a change needs one, its review starts only if both fit.
+- A workflow can set its own `priority`. The default `0` leaves the choice to this table. A review below `0` waits like a third one, unless a person asked for it or a problem blocks the merge.
+- An older Action sends no such order, so the daemon treats its reviews as before.
+
 Control the running daemon live over its `0600` local Unix control socket (or from `npx pulldemon ui`):
 
 ```bash
@@ -581,7 +600,7 @@ pulld retry --repos owner/repo-a,owner/repo-b
 
 If your own GitHub App writes the reviews, add `--bot-name "my-app[bot]"`.
 Each call starts only as many reviews as the machine can do now, so call it again until nothing waits.
-A timer that calls it every ten minutes is enough. It starts nothing while reviews are paused or used up for today.
+A timer that calls it every ten minutes is enough. It starts nothing while reviews are paused or used up for today. It leaves the second half of a daily limit to [the reviews that may not wait](#which-review-goes-first).
 It leaves a run alone after five attempts, because then a person must look.
 
 Pulldemon reads up to ten pages each for open PRs, changed files, comments and tracking issues.

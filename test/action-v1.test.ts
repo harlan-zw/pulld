@@ -3452,7 +3452,7 @@ describe('pulld action v1', () => {
     })
 
     expect(res._tag).toBe('Ok')
-    expect(submittedJob).toMatchObject({ trigger: 'pr_review', priority: 20 })
+    expect(submittedJob).toMatchObject({ trigger: 'pr_review', priority: 11 })
     expect(checkRunRequests).toHaveLength(2)
     expect(checkRunRequests[0]).toMatchObject({
       method: 'POST',

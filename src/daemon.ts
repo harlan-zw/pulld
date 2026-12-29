@@ -70,6 +70,7 @@ import {
   requiresReviewVerdict,
 } from './protocol.ts'
 import { createReviewBudget } from './review-budget.ts'
+import { canWait, keptStarts } from './review-order.ts'
 import { captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer, resolveAgentTrustTier, seatbeltTrustTiers } from './sandbox.ts'
 import { proxyLogins, redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
@@ -78,6 +79,8 @@ const RECONNECT_MIN_MS = 1000
 const RECONNECT_MAX_MS = 30_000
 export const DEFAULT_DRAIN_TIMEOUT_MS = 600_000
 const LAST_RESULTS_WAIT_MS = 30_000
+/** After a review, its security check has this long to arrive. Then its start is free for other work. */
+const SECURITY_CHECK_START_MS = 2 * 60_000
 const FORCE_CLEANUP_GRACE_MS = 5_000
 const MAX_AGENT_LOG_CHARS = 8192
 const MAX_JOB_COMPLETED_MESSAGE_CHARS = 4096
@@ -639,6 +642,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const startedAtMs = now()
   const activeByLane: Record<ExecutionLane, number> = { review: 0, patch: 0 }
   const unclaimedActiveByLane: Record<ExecutionLane, number> = { review: 0, patch: 0 }
+  /** Reviews whose security check did not start yet, and until when one start of today stays free for it. */
+  const owedChecks = new Map<string, number>()
   const recentJobs: DaemonControlRecentJob[] = []
 
   const resolveDaemonE2eePrivateKey = async (): Promise<Result<string, TaskFailure>> => {
@@ -1782,9 +1787,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
 
     if (laneProfile.maxJobsPerDay !== undefined) {
+      const max = laneProfile.maxJobsPerDay
       const todayCount = getTodayLaneCount(lane)
-      if (todayCount + unclaimedActiveByLane[lane] >= laneProfile.maxJobsPerDay) {
-        const message = `[pulld:deferred:daily_budget] Daily ${lane} lane budget reached (${todayCount}/${laneProfile.maxJobsPerDay}).`
+      const owed = lane === 'review' ? [...owedChecks].filter(([id, until]) => until > now() && id !== job.metadata?.reviewRunId).length : 0
+      const free = max - todayCount - unclaimedActiveByLane[lane] - owed
+      // A review whose security check finds no start would end unfinished, so both must fit before the first one starts.
+      const needed = Math.min(job.needsSecurityPass ? 2 : 1, max)
+      const isKept = job.trigger === 'pr_review' && canWait(job.priority) && free - needed < keptStarts(max)
+      if (free < needed || isKept) {
+        const message = free < needed
+          ? `[pulld:deferred:daily_budget] Daily ${lane} lane budget reached (${todayCount}/${max}).`
+          : `[pulld:deferred:daily_share] The other reviews of today are kept for changes with fewer reviews (${todayCount}/${max}).`
         log(`Deferring job ${job.id}: ${message}`)
         recordRecentJob({ id: job.id, repo: repoFullName, lane, trigger: job.trigger, status: 'cancelled', finishedAt: now(), message })
         emitJobEvent(job.id, {
@@ -1845,6 +1858,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       doneResolve,
     }
     activeJobs.set(job.id, entry)
+    if (typeof job.metadata?.reviewRunId === 'string')
+      owedChecks.delete(job.metadata.reviewRunId)
+    if (job.needsSecurityPass)
+      owedChecks.set(job.id, Infinity)
     activeByLane[lane] += 1
     unclaimedActiveByLane[lane] += 1
 
@@ -2622,6 +2639,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       if (!jobClaimed)
         unclaimedActiveByLane[lane] = Math.max(0, unclaimedActiveByLane[lane] - 1)
       const finalCompletion = completionState.event
+      // The Action starts the security check when it has read the review.
+      if (finalCompletion?.status !== 'succeeded')
+        owedChecks.delete(job.id)
+      else if (owedChecks.has(job.id))
+        owedChecks.set(job.id, now() + SECURITY_CHECK_START_MS)
       if (finalCompletion) {
         recordRecentJob({
           id: job.id,

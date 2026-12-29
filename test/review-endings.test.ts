@@ -72,6 +72,7 @@ const runs: [string, Scenario][] = [
   ['no machine may take this one', { jobs: ['no fit'] }],
   ['reviews are paused', { jobs: [putOff('paused')] }],
   ['the reviews of today are used up', { jobs: [putOff('daily_budget')] }],
+  ['the last reviews of today are for other changes', { jobs: [putOff('daily_share')] }],
   ['the machine waits for its plan', { jobs: [putOff('plan_limit')] }],
   ['the machine put it off', { jobs: [putOff('degraded')] }],
   ['a plan limit', { jobs: [limit(true)] }],

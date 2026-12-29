@@ -164,7 +164,7 @@ export interface JobSpec {
   /** Optional declarative descriptors for allowlisted brokered tools (always clamped to [] for untrusted jobs). */
   toolDescriptors?: ToolDescriptor[]
   limits: JobLimits
-  /** Optional scheduling priority (higher claimed first; default 0). */
+  /** Optional scheduling priority (higher claimed first; default 0). A review below 0 can wait for the next day. */
   priority?: number
   idempotencyKey?: string
   metadata?: JsonObject
@@ -180,6 +180,8 @@ export interface JobSpec {
   hasEarlierProblems?: true
   /** People called some remarks intentional on earlier pull requests. The daemon asks about them, for the same reason. */
   hasMemories?: true
+  /** A second job checks the security of this change after this one, so the review needs two starts of the daily limit. */
+  needsSecurityPass?: true
 }
 
 export interface ReviewCommentItem {
@@ -1678,6 +1680,7 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     ...(raw.readsPartialReview === true ? { readsPartialReview: true } : {}),
     ...(raw.hasEarlierProblems === true ? { hasEarlierProblems: true } : {}),
     ...(raw.hasMemories === true ? { hasMemories: true } : {}),
+    ...(raw.needsSecurityPass === true ? { needsSecurityPass: true } : {}),
   })
 }
 

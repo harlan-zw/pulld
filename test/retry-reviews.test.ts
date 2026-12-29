@@ -1,3 +1,4 @@
+import type { ReviewResult } from '../src/core/result.ts'
 import type { DaemonControlStatus } from '../src/daemon.ts'
 import { describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
@@ -9,7 +10,7 @@ const base = { ref: 'main', sha: 'b'.repeat(40) }
 const headOf = (number: number) => String(number).repeat(40).slice(0, 40)
 
 /** Pull requests whose review was put off, as our own comment records it. */
-function github(numbers: number[], comment: { login?: string, headSha?: string, run?: string, body?: string } = {}): typeof fetch {
+function github(numbers: number[], comment: { login?: string, headSha?: string, run?: string, body?: string, /** The last finished review of one of them. */ last?: Record<number, ReviewResult>, sensitive?: number } = {}): typeof fetch {
   return async (input) => {
     const path = new URL(String(input)).pathname.replace(`/repos/${repo}`, '')
     if (path === '/pulls')
@@ -24,6 +25,7 @@ function github(numbers: number[], comment: { login?: string, headSha?: string, 
           headSha: headOf(number),
           runUrl: comment.run ?? `https://github.com/${repo}/actions/runs/90${number}`,
           status: { result: 'deferred', state: 'spent' },
+          ...(comment.last?.[number] ? { previousReview: comment.last[number] } : {}),
           retry: { headSha: comment.headSha ?? headOf(number), baseSha: base.sha, baseRef: base.ref, reason: 'deferred' },
         }),
       }])
@@ -31,7 +33,7 @@ function github(numbers: number[], comment: { login?: string, headSha?: string, 
     if (path === '/contents/.pulld.yaml')
       return Response.json({}, { status: 404 })
     if (path.endsWith('/files'))
-      return Response.json([{ filename: 'src/a.ts', additions: 1, deletions: 0, status: 'modified' }])
+      return Response.json([{ filename: path === `/pulls/${comment.sensitive}/files` ? 'package.json' : 'src/a.ts', additions: 1, deletions: 0, status: 'modified' }])
     return Response.json([])
   }
 }
@@ -123,6 +125,25 @@ describe('start the reviews that no machine had room for', () => {
     const { exec } = gh()
     const result = await retry([1, 2], machine({ todayCount: 37 }), exec)
     expect(result.entries.map(entry => entry.status)).toEqual(['started', 'waiting'])
+  })
+
+  it('starts the most important one first', async () => {
+    const { calls, exec } = gh()
+    const result = await retry([1, 2, 3], machine({ active: 2 }), exec, { comment: { sensitive: 3 } })
+    expect(result.entries.map(({ prNumber, status }) => [prNumber, status])).toEqual([[3, 'started'], [1, 'waiting'], [2, 'waiting']])
+    expect(reruns(calls)).toEqual(['gh run rerun 903 --repo owner/repo'])
+  })
+
+  // GitHub counts a second start as a person who asks, so the daemon cannot keep this one back.
+  it('leaves the last reviews of a day to changes with fewer reviews', async () => {
+    const twice: ReviewResult = { result: 'review', problems: [], reviews: 2 }
+    const last = { 1: twice, 2: { ...twice, reviews: 1 }, 3: { ...twice, result: 'blocked' as const } }
+    const { exec } = gh()
+    const late = await retry([1, 2, 3], machine({ todayCount: 20 }), exec, { comment: { last } })
+    expect(late.entries.map(({ prNumber, status }) => [prNumber, status])).toEqual([[3, 'started'], [2, 'started'], [1, 'waiting']])
+    expect(late.entries[2]!.reason).toBe('The last reviews of today are kept for changes with fewer reviews.')
+    const early = await retry([1, 2, 3], machine({ todayCount: 10 }), exec, { comment: { last } })
+    expect(early.entries.map(({ status }) => status)).toEqual(['started', 'started', 'started'])
   })
 
   it.each([

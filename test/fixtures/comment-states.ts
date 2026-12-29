@@ -147,6 +147,7 @@ const pending: Record<string, NotReviewed> = {
   'paused': { state: 'paused', ...waiting },
   'failed': { state: 'failed', ...waiting },
   'spent': { state: 'spent', ...waiting },
+  'kept': { state: 'kept', ...waiting },
   'skipped': { state: 'skipped', cause: 'The pull request has changed since. Its newest commit needs its own review.', ...waiting },
   'declined': { state: 'declined', reason: 'Only a version bump.', ...waiting },
   'declined-app': { state: 'declined', repository, headSha: waiting.headSha },

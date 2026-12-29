@@ -119,7 +119,7 @@ export interface SafePublisherOptions extends ReviewBranding {
   /** The change needs a separate security check, which did not run because of the problems in this review. */
   securityCheckSkipped?: boolean
   /** What this review covers, for the next one. Missing when it did not cover the whole change. */
-  coverage?: Pick<ReviewResult, 'full' | 'settings' | 'covers' | 'judgement'>
+  coverage?: Pick<ReviewResult, 'full' | 'reviews' | 'settings' | 'covers' | 'judgement'>
   /** Everything apart from the findings of this review allows our auto-merge. */
   wantsAutoMerge?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */

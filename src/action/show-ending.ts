@@ -32,6 +32,8 @@ function waitForLimit(text: string): Extract<Stop, { why: 'waits for limit' }> {
 }
 
 export function readPutOff({ reason, summary }: { reason: string, summary: string }): Stop {
+  if (reason === 'daily_share')
+    return { why: 'spent', isKept: true }
   return reason === 'plan_limit' ? waitForLimit(summary) : { why: PUT_OFF[reason] ?? 'put off' }
 }
 
@@ -67,7 +69,7 @@ export function describeStop({ stop, check, job, hold }: EndedAs<'not reviewed'>
   const resets = stop.why === 'waits for limit' ? formatResetTime(stop.retryAt) : stop.why === 'failed' ? stop.resets : undefined
   return {
     result,
-    state,
+    state: stop.why === 'spent' && stop.isKept ? 'kept' : state,
     ...('cause' in stop && stop.cause ? { cause: stop.cause } : {}),
     ...('remedy' in stop && stop.remedy ? { remedy: stop.remedy } : {}),
     ...(resets ? { resets } : {}),

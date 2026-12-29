@@ -48,7 +48,7 @@ on:
         default: ''
         type: string
       priority:
-        description: Scheduling priority from -1000 to 1000 (higher claimed first; default 0).
+        description: Scheduling priority from -1000 to 1000 (higher claimed first). With the default 0, Pulldemon orders the reviews by itself.
         required: false
         default: 0
         type: number

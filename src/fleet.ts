@@ -11,6 +11,7 @@ import { Buffer } from 'node:buffer'
 import { readReviewCi, reviewForRevision } from './action/review-status.ts'
 import { fetchRequiredContexts } from './action/state.ts'
 import { matchCodeownersForPaths, parseCodeowners } from './codeowners.ts'
+import { hasOpenBlocker } from './core/settle.ts'
 import {
   createGitHubAppAuth,
   githubId,
@@ -40,7 +41,8 @@ import {
   renderFleetNeedsYouDigest,
 } from './repo-policy.ts'
 import { selectOverview } from './review-decision.ts'
-import { formatOverviewMarker, readReviewResult, reviewRetryForRevision } from './review-format.ts'
+import { formatOverviewMarker, readFinishedReview, readReviewResult, reviewRetryForRevision } from './review-format.ts'
+import { countReviews, orderReview } from './review-order.ts'
 import { err, ok } from './types.ts'
 
 const LEGACY_FLEET_DIGEST_MARKER = '<!-- pulld:state:fleet-digest -->'
@@ -97,7 +99,7 @@ export interface FleetDigestResult {
   body: string
   needsYouPrs: NeedsYouPullRequestInput[]
   /** `runUrl` is the GitHub Actions run that wrote the comment. */
-  retryablePrs: (ReviewRetry & { repo: string, prNumber: number, runUrl?: string })[]
+  retryablePrs: (ReviewRetry & { repo: string, prNumber: number, runUrl?: string, /** The highest number goes first. Below 0, it can wait. */ priority: number })[]
   /** Resolved CODEOWNERS handles keyed by `owner/repo#prNumber` when CODEOWNERS rules matched. */
   prOwners?: Record<string, string[]>
   trackingIssues: FleetTrackingIssue[]
@@ -554,7 +556,14 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
         : undefined
       if (retry) {
         const runUrl = readReviewResult(latestOverviewBody!)?.runUrl
-        retryablePrs.push({ repo, prNumber, ...retry, ...(runUrl ? { runUrl } : {}) })
+        const last = readFinishedReview(latestOverviewBody!)
+        const priority = orderReview({
+          isAsked: false,
+          hasOpenBlocker: hasOpenBlocker({ review: last, problems: last?.problems ?? [], lostBlockers: last?.lostBlockers ?? 0, dismissed: new Set() }),
+          reviews: countReviews(last),
+          floor,
+        })
+        retryablePrs.push({ repo, prNumber, ...retry, ...(runUrl ? { runUrl } : {}), priority })
         followUp(`Retry the review when capacity returns (\`${retry.reason}\`).`)
         continue
       }
