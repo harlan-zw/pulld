@@ -281,7 +281,8 @@ describe('proposals & prompts', () => {
     expect(prompt).toContain('comment')
     expect(prompt).toContain('propose_patch')
     expect(prompt).toContain('diff --git')
-    expect(prompt).toContain('omit `diff`')
+    expect(prompt).toContain('must include a unified `diff`')
+    expect(prompt).not.toMatch(/omit `diff`|optional unified diff|auto-captured/)
     expect(prompt).toContain('no `.git` directory')
     expect(prompt).toContain('.pulld-diff.patch')
     expect(prompt).toContain('.pulld-incremental.patch')
@@ -672,7 +673,7 @@ describe('proposals & prompts', () => {
     const patchPrompt = buildDriverSystemPrompt(makeJob({
       trustTier: 'trusted',
       allowedOutputs: ['propose_patch'],
-    }))
+    }), undefined, { canCaptureDiff: true })
     expect(patchPrompt).toContain('omit `diff`')
     expect(patchPrompt).toContain('sealed workspace baseline')
     expect(patchPrompt).toContain('Conventional Commit `title`')
