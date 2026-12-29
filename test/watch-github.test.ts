@@ -55,6 +55,27 @@ describe('watching pull requests on GitHub', () => {
     expect(calls[1]).toContain('If-None-Match: W/"one"')
   })
 
+  it('skips caching the ETag when any pull request has unknown ownership so the next check retries it', async () => {
+    const calls: string[][] = []
+    const answers = [
+      answer('200 OK', { Date: DATE, Etag: 'W/"one"' }, JSON.stringify([pull(1), pull(2)])),
+      answer('200 OK', { Date: DATE, Etag: 'W/"one"' }, JSON.stringify([pull(1), pull(2)])),
+    ]
+    let resolved = false
+    const poll = createPullRequestPoller({
+      repository: 'acme/app',
+      exec: async (command, args) => {
+        calls.push([command, ...args])
+        return answers.shift()!
+      },
+      readOwner: async raw => ok(raw.number === 2 && !resolved ? { _tag: 'Unknown' } : { _tag: 'Yours' }),
+    })
+    expect(await poll()).toMatchObject({ value: { _tag: 'Changed', pullRequests: [{ number: 1, owner: { _tag: 'Yours' } }, { number: 2, owner: { _tag: 'Unknown' } }] } })
+    resolved = true
+    expect(await poll()).toMatchObject({ value: { _tag: 'Changed', pullRequests: [{ number: 1, owner: { _tag: 'Yours' } }, { number: 2, owner: { _tag: 'Yours' } }] } })
+    expect(calls[1]).not.toContain('--header')
+  })
+
   it('never writes to GitHub', async () => {
     const { calls, poll } = setup([answer('200 OK', { Date: DATE }, '[]')])
     await poll()

@@ -30,6 +30,8 @@ export interface FakeGitHubState {
   refusals?: number
   /** When true, `gh` has no login for the server. */
   signedOut?: boolean
+  /** Path to a JSONL file streamed by `gh event listen --follow` in tests. */
+  eventStreamFile?: string
   /** GitHub API path to JSON answer. */
   api: Record<string, unknown>
   /** GitHub API path to patch text. */
@@ -110,6 +112,28 @@ if (args[0] === 'auth') {
   process.stdout.write(args[2] === 'get' ? state.credential : '')
   process.exit(0)
 }
+if (args[0] === 'event' && args[1] === 'listen') {
+  if (!state.eventStreamFile) {
+    process.stderr.write('unknown command "event" for "gh"\\n')
+    process.exit(1)
+  }
+  const { existsSync } = require('node:fs')
+  process.stderr.write('Listening for events.\\n')
+  let offset = 0
+  const flush = () => {
+    if (!existsSync(state.eventStreamFile))
+      return
+    const text = readFileSync(state.eventStreamFile, 'utf8')
+    if (text.length > offset) {
+      process.stdout.write(text.slice(offset))
+      offset = text.length
+    }
+  }
+  flush()
+  const timer = setInterval(flush, 25)
+  process.on('SIGTERM', () => { clearInterval(timer); process.exit(0) })
+  return
+}
 const isPullRequest = args.includes('repos/acme/app/pulls/7')
 if (isPullRequest && state.restPullRequest) {
   if (state.restPullRequest.error) {
@@ -135,6 +159,8 @@ if (args.includes('--allow-escape-sequences') && !(patch && answer.includes('\\u
   process.stderr.write('unknown flag: --allow-escape-sequences\\n')
   process.exit(1)
 }
+if (args.includes('--include'))
+  process.stdout.write('HTTP/2.0 200 OK\\nDate: ' + new Date().toUTCString() + '\\r\\n\\r\\n')
 process.stdout.write(patch ? answer : JSON.stringify(answer))
 `
 
@@ -216,6 +242,7 @@ export async function fakeGitHub(base: Files, change: Files) {
       base: { ref: 'main', sha: baseSha, repo: { full_name: 'acme/app', private: false } },
       head: { ref: 'feature', sha, repo: { full_name: 'acme/app' } },
     }
+    state.api['repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=100&page=1'] = [state.api['repos/acme/app/pulls/7']]
     state.api[compare] = { files: names.map(filename => ({ filename, status: 'modified', additions: 1, deletions: 1, patch: '@@' })) }
     state.diff[compare] = `${git(author, 'diff', baseSha, sha)}\n`
     state.api['repos/acme/app/rules/branches/main?per_page=100'] = [{
