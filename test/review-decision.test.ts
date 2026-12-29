@@ -208,6 +208,13 @@ it.each(['disabled', 'skipped', 'failed', 'no_push', 'pushed'])('reports %s with
   expect(resolvePullRequestReview({ ...input, comments: [blocked], checkRun })).toMatchObject({ verdict: 'blocked', repair })
 })
 
+it('keeps the repair on the reviewed commit after the branch moves', () => {
+  const checkRun = { ...check, output: { summary: summary('pushed') } }
+  const decision = resolvePullRequestReview({ ...input, headSha: 'c'.repeat(40), comments: [blocked], checkRun })
+  expect(decision).toMatchObject({ status: 'stale', previousBlocker: { commentId: 3 } })
+  expect(decision).not.toHaveProperty('repair')
+})
+
 it.each([
   { app: { id: 999 } },
   { name: 'some other check' },

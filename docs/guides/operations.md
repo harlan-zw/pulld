@@ -51,6 +51,12 @@ The optional `decision.repair` field reports the outcome for this review.
 
 If the field is absent, the outcome is unknown. A push alone never clears a finding.
 
+The repair belongs to the commit that had the problem.
+For example, a review of commit A can push commit B.
+To inspect that repair, pass A’s head SHA, base SHA, base branch and check with its matching review comment.
+Only that decision can report `pushed`. Once the comment changes, you may need the earlier review record.
+For a merge decision, read B instead. The review of A is stale for B.
+
 ## Read a review result in GitHub Actions
 
 A successful job can skip review. Use the outputs from the [composite action](../../action.yml) or [reusable workflow](../../.github/workflows/pulld.yml).
