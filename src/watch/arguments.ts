@@ -3,11 +3,14 @@ import { parseIntFlag, tokenizeArgs } from '../cli-arguments.ts'
 import { parseRepositoryName } from '../github-auth.ts'
 import { err, ok } from '../types.ts'
 import { MAX_REPOSITORIES } from './settings.ts'
+import { parseTrialDay } from './trial.ts'
 
 export interface WatchArguments {
   /** Empty means "the same as last time". */
   repositories: string[]
   dailyLimit?: number
+  /** The last day of a trial, such as 2027-03-15. */
+  until?: string
   json: boolean
   /** `install` and `uninstall` manage the background service. */
   action: 'run' | 'install' | 'uninstall'
@@ -15,7 +18,7 @@ export interface WatchArguments {
 }
 
 const JOB_FLAGS = ['--after-seq', '--relay', '--token']
-const VALUE_FLAGS = ['--daily-limit']
+const VALUE_FLAGS = ['--daily-limit', '--until']
 const SWITCHES = ['--install', '--uninstall', '--dry-run']
 
 const refuse = (message: string): Result<never, TaskFailure> => err({ _tag: 'Configuration', message })
@@ -45,11 +48,15 @@ export function parseWatchArguments(args: readonly string[]): Result<WatchArgume
   const dailyLimit = parseIntFlag(values.get('--daily-limit'), '--daily-limit', 1, 500)
   if (dailyLimit._tag === 'Err')
     return dailyLimit
+  const rawUntil = values.get('--until')
+  const until = rawUntil === undefined ? ok(undefined) : parseTrialDay(rawUntil, Date.now())
+  if (until._tag === 'Err')
+    return until
   if (booleans.has('--install') && booleans.has('--uninstall'))
     return refuse('Choose --install or --uninstall.')
   const action = booleans.has('--install') ? 'install' : booleans.has('--uninstall') ? 'uninstall' : 'run'
   const dryRun = booleans.has('--dry-run')
   if (dryRun && action !== 'install')
     return refuse('--dry-run works with --install only.')
-  return ok({ repositories, ...(dailyLimit.value !== undefined ? { dailyLimit: dailyLimit.value } : {}), json: booleans.has('--json'), action, dryRun })
+  return ok({ repositories, ...(dailyLimit.value !== undefined ? { dailyLimit: dailyLimit.value } : {}), ...(until.value !== undefined ? { until: until.value } : {}), json: booleans.has('--json'), action, dryRun })
 }
