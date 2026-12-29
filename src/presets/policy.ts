@@ -172,7 +172,7 @@ export const BUILTIN_REVIEW_POLICIES: Record<PresetBucket, ReviewPolicy> = {
     name: 'rapid',
     fleetPriority: 1,
     reviewers: ['correctness'],
-    modelTier: { default: 'fast', stage1: 'fast', elevated: 'flagship' },
+    modelTier: { default: 'standard', stage1: 'fast', elevated: 'flagship' },
     fastMerge: { minEase: 3, minConfidence: 80, allowSanityProof: true, docsAndDepsOnly: false, requireTestChange: false },
     delicateMaxEase: 1,
     issueSpecMaxEase: 1,

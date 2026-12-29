@@ -200,6 +200,30 @@ describe('pulldemon watch', () => {
     expect(later.output.out).toContain('Pulldemon checks again before each review.')
   })
 
+  it('wakes immediately on gh event listen pushes without waiting for the 60s poll', async () => {
+    const streamFile = join(github.root, 'events.jsonl')
+    github.state.eventStreamFile = streamFile
+    await github.save()
+
+    const session = watch('acme/app')
+    await until(() => session.output.out.includes('issuecomment'))
+    expect(reviews).toBe(1)
+
+    // Land a new commit while the watcher is resting inside its 60-second poll window, then emit a push event.
+    await github.openPullRequest(await github.commit({ 'src/a.ts': 'export const a = 42\n' }, 'feat: second'))
+    github.git(github.author, 'push', '-q', github.server, 'feature')
+    github.state.comments = await github.comments()
+    await pushedAnHourAgo()
+    await writeFile(streamFile, `${JSON.stringify({
+      id: 'evt-watch-1',
+      type: 'com.github.pull_request.head.changed.v1',
+      data: { api_url: 'https://api.github.com/repos/acme/app/pulls/7' },
+    })}\n`)
+
+    await until(() => reviews === 2)
+    await session.stop()
+  })
+
   it('asks for a repo when it knows none', async () => {
     const { output, code } = cli(['watch'])
     expect(await code).toBe(1)

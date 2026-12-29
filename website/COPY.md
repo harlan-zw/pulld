@@ -13,7 +13,7 @@ Canonical user-visible copy for `pulldemon.*`.
 | Secondary CTA | `Try it` | Hero secondary light pill |
 | Closing CTA | `Try it on a pull request` | Closing poster |
 | Search Description | `Open source AI code review for GitHub pull requests, on your own machine. MIT licensed, and free on private repos.` | Meta description, social cards |
-| Quickstart Command | `npx pulldemon review` | Docs, `/raw`. The try section adds the two lines that name a model |
+| Quickstart Command | `npx pulldemon review` | Docs, `/raw`. The try section shows it first |
 | Self-Host Relay Command | `npx pulldemon relay deploy --dir ./relay --owners <github-login>` | `/raw` |
 | Local UI Command | `npx pulldemon ui` | `/raw` |
 | Closing Poster H2 | `OWN YOUR PR REVIEWER.` | Pre-footer closing poster |

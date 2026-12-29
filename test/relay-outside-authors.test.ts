@@ -50,6 +50,8 @@ async function delivery(eventName: string, payload: JsonObject, options: { polic
         return Response.json({}, { status: permission })
       if (permission)
         return Response.json({ permission })
+      if (pathname === '/apps/acme-agent')
+        return Response.json({ slug: 'acme-agent', owner: { login: 'acme', type: 'Organization' } })
       if (pathname.endsWith('/pulls/7'))
         return Response.json({ number: 7, state: 'open', changed_files: 0, base: { ref: 'main', sha: base }, head: { sha: head, repo: { full_name: 'stranger/app' } } })
       if (pathname.endsWith('/check-runs'))
@@ -119,6 +121,18 @@ describe('the GitHub App route', () => {
     const labeled = issue('labeled', 'NONE', { label: { name: 'pulld:triage' }, sender: person('maintainer') })
     expect(await delivery('issues', labeled, { permissions: { maintainer: 'write' } })).toMatchObject({ trigger: 'issue_opened', trustTier: 'untrusted' })
     expect(await delivery('issues', labeled, { permissions: { maintainer: 'triage' } })).toEqual({ ...skipped, reason: 'maintainer added pulld:triage to #7 and cannot push to the repository.' })
+  })
+
+  it('treats an App of the owner like any other App', async () => {
+    const app = { login: 'acme-agent[bot]', type: 'Bot' }
+    const byApp = (action: string, extra: JsonObject = {}) => ({ ...issue(action, 'CONTRIBUTOR', { sender: person('maintainer'), ...extra }), issue: { number: 7, title: 'Broken', body: 'Words', user: app, author_association: 'CONTRIBUTOR' } })
+    const permissions = { maintainer: 'write' }
+    const left = { skipped: 'OutsideAuthor', writes: [], reason: expect.stringContaining('acme-agent[bot]') }
+    // It starts nothing by itself. With the label, the job has no write tools.
+    expect(await delivery('issues', byApp('opened'), { permissions })).toBeUndefined()
+    expect(await delivery('issues', byApp('labeled', { label: { name: 'pulld:triage' } }), { permissions })).toMatchObject({ trustTier: 'untrusted', allowedOutputs: ['triage_issue', 'comment'] })
+    const change = fork('CONTRIBUTOR')
+    expect(await delivery('pull_request', { ...change, pull_request: { ...change.pull_request, user: app } }, { permissions })).toEqual(left)
   })
 
   it('names the login and the way in, and never repeats words by the author', async () => {

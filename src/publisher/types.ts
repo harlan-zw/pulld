@@ -1,3 +1,6 @@
+import type { ClosedFinding } from '../core/closing.ts'
+import type { Memory } from '../core/memory.ts'
+import type { ReviewResult } from '../core/result.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../github-auth.ts'
 import type { GitHubRestHelper } from '../github.ts'
 import type { ReviewBranding } from '../license.ts'
@@ -8,6 +11,7 @@ import type { PublisherIdentity } from '../profile.ts'
 import type { HarnessIssueCategory, SafeOutputProposal, SafeOutputType } from '../protocol.ts'
 import type { ObserveShadowMarkerState, PartialReview, RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown, ReviewVerdict } from '../review-format.ts'
 import type { Result, TaskFailure } from '../types.ts'
+import type { ReviewFacts } from './review-comment.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { normalizeStateKey } from '../protocol.ts'
 
@@ -29,6 +33,8 @@ export interface SafePublisherOptions extends ReviewBranding {
   allowedStateKey?: string
   /** Optional target PR/issue numbers permitted for comment, post_review, reply_review_comment, set_labels, enable_auto_merge, triage_issue, and update_pr proposals. */
   allowedTargetNumbers?: readonly number[]
+  /** The comment of a person that this job answers, as GitHub named it in the event. `isTrusted` is false on a pull request from a fork. */
+  replyTo?: { commentId: number, isTrusted: boolean }
   /** When set, every `propose_patch` proposal must explicitly set `targetPrNumber` to this PR number (prevents opening or updating unrelated PRs during automatic repair). */
   requirePatchTargetPrNumber?: number
   workspaceDir?: string
@@ -67,12 +73,18 @@ export interface SafePublisherOptions extends ReviewBranding {
   diffText?: string
   /** Optional dismissed finding fingerprints suppressed from canonical review comments and inline threads. */
   dismissedFingerprints?: ReadonlySet<string>
+  /** Those that a person closed, with what is known about them. */
+  closed?: readonly ClosedFinding[]
   /** Optional automatic repair round lineage persisted in the canonical PR overview comment. */
   repairLineage?: RepairLineageState
   /** Optional explicit classifier observe-mode shadow state persisted in the canonical PR overview comment. */
   observeShadow?: ObserveShadowMarkerState
   /** Whether structured PR overview comments render 1-click follow-up action checkboxes (default true). */
   showControls?: boolean
+  /** A ticked box can fold remarks like this away on the next pull requests. False for a fork, and where nobody listens. */
+  remembers?: boolean
+  /** What people called intentional on other pull requests. It only moves small remarks into a list of their own. */
+  memories?: readonly Memory[]
   /** Optional accepted `@pulld` commands rendered in the review comment footer. */
   commands?: readonly string[]
   /** Optional risk flag displayed in canonical PR overview headlines when zero blocking findings exist. */
@@ -93,10 +105,23 @@ export interface SafePublisherOptions extends ReviewBranding {
   omitReviewedShaMarker?: boolean
   /** The review did not cover the whole change. It never approves, and it never closes an earlier thread as fixed. */
   partial?: PartialReview
+  /** The release that reviewed cannot answer whether an earlier problem is gone. */
+  outdatedReviewer?: boolean
   /** Set when the caller did not read the earlier review, so the publisher keeps a blocker that `partial` does not clear. */
   keepEarlierBlocker?: boolean
   /** Names the files that a rule left out of the review. */
   notRead?: string
+  facts?: ReviewFacts
+  /** Old names of files in this change. */
+  renames?: ReadonlyMap<string, string>
+  /** Those files. Nothing in them can be called fixed. */
+  unreadFiles?: readonly string[]
+  /** The change needs a separate security check, which did not run because of the problems in this review. */
+  securityCheckSkipped?: boolean
+  /** What this review covers, for the next one. Missing when it did not cover the whole change. */
+  coverage?: Pick<ReviewResult, 'full' | 'settings' | 'covers' | 'judgement'>
+  /** Everything apart from the findings of this review allows our auto-merge. */
+  wantsAutoMerge?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
   reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch
@@ -114,8 +139,8 @@ export interface SafePublisherOptions extends ReviewBranding {
 
 export type PublishedOutput
   = | { type: 'comment', id: number, url?: string, updated: boolean }
-    | { type: 'post_review', id: number, verdict?: ReviewVerdict, blockingCount?: number, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
-    | { type: 'reply_review_comment', id: number, prNumber: number, commentId: number, url?: string }
+    | { type: 'post_review', id: number, /** The first line of the comment, for a check. */ title?: string, verdict?: ReviewVerdict, blockingCount?: number, /** A person should see it before the change merges. */ hasSmallerProblem?: true, uncheckedBlocker?: true, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
+    | { type: 'reply_review_comment', id: number, prNumber: number, commentId: number, url?: string, /** What we could not do. The reply itself is there. */ warning?: string }
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }
     | { type: 'upsert_issue', number: number, stateKey: string, url?: string, action: 'created' | 'updated' | 'closed' | 'noop' }
@@ -180,6 +205,13 @@ export function isReviewAuthor(item: Record<string, unknown>, options: TrustedSt
   if (actor)
     return author === actor
   return options.appId === undefined && BUILTIN_TRUSTED_BOT_LOGINS.has(author)
+}
+
+/** A person, or the workflow of somebody else, can write in the same place. So a decision counts only from who we are now. */
+export function isOwnAuthor(item: Record<string, unknown>, { actorLogin, appId }: TrustedStateAuthorOptions): boolean {
+  // The settings can hold a display name, and that is nobody's login.
+  const isLogin = actorLogin !== undefined && /^[a-z\d][a-z\d-]*(?:\[bot\])?$/i.test(actorLogin.trim())
+  return isReviewAuthor(item, { ...(isLogin ? { actorLogin } : {}), ...(appId !== undefined ? { appId } : {}) })
 }
 
 export function isTrustedBotAuthor(

@@ -3,6 +3,7 @@ import type { JsonValue, Result, TaskFailure } from './types.ts'
 import type { WatchSettings } from './watch/settings.ts'
 import type { WatchCommandOptions } from './watch/setup.ts'
 import type { WatchState } from './watch/state.ts'
+import { spawn } from 'node:child_process'
 import { renameSync } from 'node:fs'
 import { requestControl, startControlServer } from './control.ts'
 import { localProfilePath } from './local-readiness.ts'
@@ -10,6 +11,7 @@ import { runLocalReview } from './local-review.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { readAccountId } from './trust-facts.ts'
 import { err, ok } from './types.ts'
+import { createPullRequestEventStream } from './watch/events.ts'
 import { createPullRequestPoller } from './watch/github.ts'
 import { runWatch } from './watch/loop.ts'
 import { readWatchSettings, watchPaths, writeWatchSettings } from './watch/settings.ts'
@@ -125,6 +127,14 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
         }),
       }),
       signal: stop.signal,
+      ...(!options.exec
+        ? {
+            createEventStream: onEvent => createPullRequestEventStream({
+              onEvent,
+              spawn: (command, args) => spawn(command, [...args], { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] }),
+            }),
+          }
+        : {}),
       onEvent: event => stdout(json ? `${JSON.stringify({ time: new Date().toISOString(), ...event })}\n` : formatWatchEvent(event, watched, Date.now())),
     })
     print('\nStopped. New commits wait until you start Pulldemon again.\n')

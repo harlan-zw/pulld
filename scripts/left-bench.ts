@@ -59,7 +59,10 @@ function read(text: string): { answer: Answer, text: string }[] {
   for (const [index, line] of lines.entries()) {
     if (/^(?:#{1,6}\s|\*\*)/.test(line)) {
       const name = line.replace(/[#*:]/g, '').replace(/\(\d+\)/g, '').trim().toLowerCase()
-      if (name === 'gone' || name === 'still there' || name === 'cannot tell')
+      // The command prints "Fixed". Answers before version 0.1.1 say "Gone".
+      if (name === 'fixed' || name === 'gone')
+        section = 'gone'
+      else if (name === 'still there' || name === 'cannot tell')
         section = name
       else if (/^next\b/.test(name) || index === 0)
         section = undefined

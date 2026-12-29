@@ -1,30 +1,87 @@
 # Vision
 
-Pulldemon runs pull request reviews and reactive GitHub workflows using your own local agent provider.
+Pulldemon is the pull request reviewer you own.
 
-Optimize for operator control, strict trust boundaries, and zero vendor lock-in.
-Never upload personal provider credentials, OAuth tokens, or API keys to remote relays or GitHub secrets.
+After your last push, it answers three questions:
 
-## Two-Plane Architecture
+1. Was this exact commit reviewed?
+2. Which problems are really fixed?
+3. What is left before you merge?
 
-Pulldemon separates fast review dispatch from sandboxed patch verification across two planes.
+[GLOSSARY.md](GLOSSARY.md) names the parts. [website/COPY.md](website/COPY.md) holds the exact public words.
 
-- **Plane 1, Zero-YAML reviews:** A private GitHub App sends webhook events to a Plane 1 Cloudflare Relay (self-hosted or `relay.pulld.dev`). Your local daemon runs the review with your local logins and posts structured findings to GitHub.
-- **Plane 2, verified patches and tools:** GitHub Actions signs in to your relay with short-lived OIDC tokens. It runs `verify` inside Bubblewrap and keeps `tool-secrets` off your daemon.
+## Who it is for
+
+One person who owns their repositories, public or private.
+Agents write most of their code, and they already pay for a Claude or ChatGPT plan.
+They cannot read every line before they merge.
+They look for us when their review bot runs out of credits, stays silent or says too much.
+
+We do not design for companies that need compliance papers, for GitLab, or for code by strangers on a personal login.
+
+## What you own
+
+| You own | What that means |
+| --- | --- |
+| The machine | Reviews run where you choose, with your own logins. |
+| The code | Pulldemon is MIT licensed, and every feature is free. |
+| The rules | They are plain files in your repository. |
+| What it learns | It stays in your GitHub. You can read and delete it. |
+| The record | The full report of each pull request stays with you. |
+
+The AI model still belongs to its provider, unless you run your own.
+A one-time key can remove our name. There is no subscription.
+
+## Where we win
+
+- **Every review arrives.** A finished review always shows. When there is none, we say why.
+- **"Fixed" is true.** We say it only after a check on the new commit.
+- **One clear answer.** A person understands the comment in ten seconds.
+
+We do not race to find the most bugs. We take care of what happens after a problem is found.
 
 ## What belongs
 
-- Local reviews (`pulld review`) with no cloud setup, plus private GitHub App setup (`pulld app create`, `pulld doctor`).
-- Typed workflow planning, gated pull request reviews, finding deduplication, live throttled progress, and sandboxed proof runs.
-- Local CLI agent providers (`claude`, `codex`, `opencode`) with credential isolation and automatic rate-limit failover.
-- Offline Ed25519 license verification (`PULLD_LICENSE_KEY`) for optional white-labeling, with no network calls.
-- Lean runtime modules and clear entry points under `src/` and `relay/`.
+- Reviews of the owner's changes, from the terminal and on a pull request.
+- Each problem, from any reviewer, followed until it is fixed or a person rejects it.
+- A full report for each pull request, on the owner's machine. The comment gives the answer. The report gives the detail.
+- Threads that remember. The owner replies once in plain words. Pulldemon says what it will remember, and forgets it when that reply is deleted.
+- Reviews in the background that respect the limits of the owner's plan.
+- The relay, the GitHub App and GitHub Actions, as ways to deliver a review. See [Run your own relay](docs/guides/self-host.md).
+
+Monitors, issue triage and repairs keep working, but reviews come first.
 
 ## What to reject
 
-- Letting repository configuration run arbitrary shell commands, JavaScript, or unallowlisted actions.
-- Uploading personal OAuth tokens or provider API keys to remote relays or GitHub Actions secrets.
-- Running untrusted pull request code unsandboxed on local hosts.
-- Lock-in to a single hosted model, proprietary review SaaS, or phone-home license server.
-- Expanding a workflow or preset beyond its operator repository policy.
-- Heavy runtime dependencies or opaque prompt frameworks that hide what the agent provider sends and receives.
+**Trust**
+
+- Personal logins, OAuth tokens or provider API keys on a relay or in GitHub secrets.
+- Code from a pull request that runs on the owner's machine without a sandbox.
+- Repository settings that run any shell command, JavaScript or action outside the allowlist.
+- A workflow or preset that does more than the operator's repository policy allows.
+- Text by strangers that can teach it something, or that reaches a job that can write.
+
+**Honesty**
+
+- "Fixed", "ready" or "no problems" without a check that proves it.
+- A memory that the owner cannot see, or one that hides a serious or security problem on the next pull request.
+- Scores, percentages and inside words in a comment.
+
+**Ownership**
+
+- A hosted dashboard that keeps the owner's code or reviews.
+- A feature that needs the paid key, a subscription or a license server that phones home.
+- Usage tracking in the product.
+- Lock-in to one model or one provider.
+- Heavy dependencies, or frameworks that hide what a provider sends and receives.
+
+## What we may claim
+
+| Claim | When |
+| --- | --- |
+| Open source, free on private repositories, runs on your machine | Always |
+| Runs on the Claude or ChatGPT plan you already pay for | Only next to the limits: your own changes, and the systems that we tested |
+| Follows every problem until it is fixed | Only after our tests show that no serious problem is wrongly called fixed |
+| Remembers what you tell it | Only when a person can see and delete each memory |
+
+Never claim that we find more bugs than others, that we are the only one, or that your code never leaves your machine.

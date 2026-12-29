@@ -334,7 +334,7 @@ export async function runPulldLogin(options: RunPulldLoginOptions = {}): Promise
         if (parsed._tag === 'Err')
           return sendText(res, 400, parsed.error.message)
         if (!constantTimeStrEqual(parsed.value.state, expectedState))
-          return sendText(res, 403, 'State mismatch. Run "pulld login" again.')
+          return sendText(res, 403, 'State mismatch. Run "npx pulldemon login" again.')
 
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
@@ -361,7 +361,7 @@ export async function runPulldLogin(options: RunPulldLoginOptions = {}): Promise
       options.onReady?.({ startUrl, callbackUrl, port: boundPort, state: expectedState })
       if (!options.noOpen)
         (options.openUrl ?? openBrowserBestEffort)(startUrl)
-      timer = setTimeout(() => finish(err({ _tag: 'Transient', message: `Login timed out after ${timeoutSec} seconds. Run "pulld login" again.` })), timeoutSec * 1000)
+      timer = setTimeout(() => finish(err({ _tag: 'Transient', message: `Login timed out after ${timeoutSec} seconds. Run "npx pulldemon login" again.` })), timeoutSec * 1000)
       timer.unref()
     })
   })

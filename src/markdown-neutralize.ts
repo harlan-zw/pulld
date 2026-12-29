@@ -20,6 +20,8 @@ export interface NeutralizeGitHubMarkdownOptions {
    * already closed by existing human-authored text so PR conformance edits preserve them.
    */
   allowedClosingRefs?: ReadonlySet<string>
+  /** The description has a `[skip review]` line already, and an edit must keep it. */
+  keepSkipLine?: boolean
   /**
    * Optional `owner/repo` slug used to canonicalize local `#N` and qualified `owner/repo#N`
    * issue references when comparing against `allowedClosingRefs`.
@@ -58,6 +60,7 @@ const EMAIL_PATTERN = /(?<![\w.%+-])[\w.%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi
 const SCOPED_NPM_PATTERN = /(?<![\w.%+-])@[a-z0-9~-][a-z0-9._~-]*\/[a-z0-9~-][a-z0-9._~-]*/g
 const MENTION_AT_PATTERN = /@(?=[a-z0-9])/gi
 const HTML_COMMENT_OPEN = /<!--/g
+const SKIP_LINE_OPEN = /^[ \t]*\[(?=skip review\])/gim
 
 const ISSUE_REF_PATTERNS: readonly RegExp[] = [
   /^(?:#|&#0*35;|&#x0*23;|&num;)\d+\b/i,
@@ -575,6 +578,12 @@ export function neutralizeGitHubMarkdown(
     if (!protectedByCode && !inSpans(idx, preservedCommentSpans))
       insertAt.add(idx + 1)
     commentMatch = HTML_COMMENT_OPEN.exec(text)
+  }
+
+  // 4. Only a person decides that a pull request gets no review. An agent must never write that line for them.
+  if (!commentMode && !options.keepSkipLine) {
+    for (const [, end] of collectPatternSpans(text, SKIP_LINE_OPEN))
+      insertAt.add(end)
   }
 
   return insertZeroWidthSpaces(text, insertAt)

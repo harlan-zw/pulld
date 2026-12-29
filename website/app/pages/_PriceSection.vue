@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { discordUrl } from '~/site'
 import { liveCheckoutUrl } from '../../../relay/src/license-offer'
 
 const section = useTemplateRef<HTMLElement>('section')
@@ -56,9 +55,9 @@ whenever(visible, () => execute(), { once: true })
               Buy a key
             </a>
             <span v-else-if="status === 'success' || status === 'error'" class="font-bold text-hazard">Checkout is unavailable. Try again later.</span>
-            <a :href="discordUrl" class="inline-flex min-h-11 items-center font-bold underline underline-offset-4 hover:text-hazard">
+            <NuxtLink to="/support/" class="inline-flex min-h-11 items-center font-bold underline underline-offset-4 hover:text-hazard">
               Ask about a key
-            </a>
+            </NuxtLink>
           </div>
         </div>
       </div>

@@ -3,12 +3,12 @@ import type { GitHubRestHelper } from '../github.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import { githubId, githubObject, parseRepositoryName } from '../github-auth.ts'
 import { createGitHubRestHelper } from '../github.ts'
-import { loadEffectiveRepoPulldConfigFromReader } from '../repo-policy.ts'
+import { gitHubPolicyReader, loadEffectiveRepoPulldConfigFromReader } from '../repo-policy.ts'
 import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha } from '../review-format.ts'
 import { err, ok } from '../types.ts'
 import { createReviewLabels, settledReviewLabel } from './review-labels.ts'
 import { DEFAULT_AUTO_MERGE_LABEL, readEventPayload } from './router.ts'
-import { fetchPullRequestFiles, gitHubPolicyReader, inspectBotPrComments } from './state.ts'
+import { fetchPullRequestFiles, inspectBotPrComments } from './state.ts'
 
 async function associatedPr(github: GitHubRestHelper, repoPath: string, headSha: string, pulls: unknown) {
   if (!Array.isArray(pulls))
@@ -115,6 +115,7 @@ export async function refreshReviewLabel(
     runUrl: undefined,
     signal: options.signal,
     autoMergeLabel: policy.value.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL,
+    optionalChecks: policy.value.optionalChecks,
     refresh: { previous, mergeSha, body: overview.body },
   }).settle(overview.id)
   if (failure)

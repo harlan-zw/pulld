@@ -1,11 +1,13 @@
 import type { AgentDriver } from '../src/drivers/types.ts'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { runCli } from '../src/cli.ts'
 import { runDoctor, runLocalReview } from '../src/index.ts'
 import { ownEditsAccess, probeLocalReview } from '../src/local-readiness.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
@@ -35,10 +37,19 @@ const claudeAnswer = [
  */
 const FAKE_CLAUDE = `
 login="$HOME/.claude/.credentials.json"
-if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
+# Version 2.1.292 keeps its lock after this question. A renewal right after it then does nothing.
+case "$*" in *' auth status '*) : > "$HOME/locked"; echo '{"loggedIn":true}'; exit 0 ;; esac
 if [ "$1" = --help ]; then echo '--forward-subagent-text --include-hook-events'; exit 0; fi
 read -r request
+# This one renews an old login before the review. It asks no model.
+if [ "$request" = /cost ]; then
+  : > "$HOME/renewing"
+  [ -e "$HOME/slow" ] && sleep 2.5
+  [ -e "$HOME/locked" ] || case "$(cat "$login")" in *expired*) echo renewed > "$login" ;; esac
+  exit 0
+fi
 case "$(cat "$login")" in
+  *expired*) echo 'OAuth token has expired (401)' >&2; exit 1 ;;
   *refuse*) echo ' tried' >> "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
   *stale*) echo fresh > "$login"; echo 'OAuth token has expired (401)' >&2; exit 1 ;;
   *race*) echo working > "$login"; sleep 1 ;;
@@ -133,6 +144,57 @@ describe('a review on your own Claude login', () => {
     expect(await readFile(login, 'utf8')).toBe('refreshed\n')
   })
 
+  it.skipIf(!canRunBwrap)('says what it waits for when the login takes long to renew', async () => {
+    const { cwd, env, home } = await signedIn()
+    const linesOf = async () => {
+      const lines: string[] = []
+      await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true, onProgress: line => lines.push(line) })
+      return lines.map(line => line.split('.')[0])
+    }
+    expect(await linesOf()).toEqual(['Reviewing 1 changed file with Claude Code'])
+    await writeFile(join(home, 'slow'), '')
+    expect(await linesOf()).toEqual(['Checking your Claude login', 'Reviewing 1 changed file with Claude Code'])
+  })
+
+  it.skipIf(!canRunBwrap)('renews an old login before anything else asks Claude about it', async () => {
+    const { cwd, env, login } = await signedIn({ login: 'expired' })
+    expect(await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
+    // The review itself saves its own new login.
+    expect(await readFile(login, 'utf8')).toBe('refreshed\n')
+  })
+
+  it.skipIf(!canRunBwrap)('asks nothing more after a stop during the renewal', async () => {
+    const { cwd, env, login, home } = await signedIn({ login: 'expired' })
+    await writeFile(join(home, 'slow'), '')
+    const stop = new AbortController()
+    const review = runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true, signal: stop.signal })
+    while (!existsSync(join(home, 'renewing')))
+      await setTimeout(20)
+    stop.abort()
+    expect(await review).toMatchObject({ _tag: 'Err' })
+    // Behind a proxy of a company, a second Claude Code would use the same old login now.
+    expect(existsSync(join(home, 'locked'))).toBe(false)
+    await vi.waitFor(async () => expect(await readFile(login, 'utf8')).toBe('renewed\n'), { timeout: 5000 })
+  })
+
+  it('renews an old login in doctor too, and says so when it takes long', async () => {
+    const { env, login, home } = await signedIn({ login: 'expired' })
+    await writeFile(join(home, 'slow'), '')
+    const out: string[] = []
+    const errors: string[] = []
+    await runCli(['doctor'], {
+      env,
+      cwd: home,
+      platform: 'linux',
+      checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }),
+      stdout: text => out.push(text),
+      stderr: text => errors.push(text),
+    })
+    expect(out.join('')).toContain('Local review will use claude.')
+    expect(errors).toEqual(['Checking your Claude login. This can take up to a minute.\n'])
+    expect(await readFile(login, 'utf8')).toBe('renewed\n')
+  })
+
   it.skipIf(!canRunBwrap)('tries once more when the login changed during the review', async () => {
     const { cwd, env } = await signedIn({ login: 'stale' })
     expect(await runLocalReview({ baseRef: 'main', cwd, env, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed' } })
@@ -184,6 +246,8 @@ describe('a review on your own Claude login', () => {
       ? Response.json({ data: [{ id: 'local' }] })
       : Response.json({ choices: [{ message: { role: 'assistant', content: modelAnswer } }] }))
     expect(await runLocalReview({ baseRef: 'main', cwd, env: model, bwrapAvailable: true })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
+    // A review on a local model starts no program that talks to another company.
+    expect(existsSync(join(home, 'locked'))).toBe(false)
 
     await writeFile(join(home, '.local/bin/codex'), '#!/bin/sh\necho codex 1\n', { mode: 0o755 })
     const doctorFor = (vars: NodeJS.ProcessEnv) => runDoctor({ env: vars, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
@@ -302,7 +366,7 @@ describe('a review on your own Claude login', () => {
   })
 
   it('offers other ways when no provider is set up', async () => {
-    const { cwd, env } = await signedIn()
+    const { cwd, env } = await signedIn({ login: null })
     const review = await runLocalReview({ baseRef: 'main', cwd, env: { ...env, PATH: '/usr/bin:/bin' }, bwrapAvailable: true })
     for (const step of ['claude auth login', 'npx pulldemon review --base main --driver http'])
       expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining(`\n    ${step}\n`) } })

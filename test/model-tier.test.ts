@@ -2,22 +2,23 @@ import { describe, expect, it } from 'vitest'
 import { DEFAULT_MODEL_TIER, parseModelTier, resolveProviderModel } from '../src/model-tier.ts'
 
 describe('model tier abstraction', () => {
-  it('defaults to flagship (Opus 5.5 tier) when PULLD_MODEL_TIER is omitted', () => {
+  it('defaults to flagship (the newest Opus) when PULLD_MODEL_TIER is omitted', () => {
     expect(parseModelTier(undefined)).toEqual({ _tag: 'Ok', value: DEFAULT_MODEL_TIER })
     expect(parseModelTier('')).toEqual({ _tag: 'Ok', value: 'flagship' })
     expect(parseModelTier('STANDARD')).toEqual({ _tag: 'Ok', value: 'standard' })
     expect(parseModelTier('fast')).toEqual({ _tag: 'Ok', value: 'fast' })
     expect(parseModelTier('invalid-tier')._tag).toBe('Err')
 
-    expect(resolveProviderModel('claude')).toEqual({ _tag: 'Ok', value: 'claude-opus-5-5' })
+    // Claude Code knows which model is the newest of each family. A version here would be old a few weeks later.
+    expect(resolveProviderModel('claude')).toEqual({ _tag: 'Ok', value: 'opus' })
     expect(resolveProviderModel('codex')).toEqual({ _tag: 'Ok', value: undefined })
     expect(resolveProviderModel('agy')).toEqual({ _tag: 'Ok', value: undefined })
     expect(resolveProviderModel('opencode')).toEqual({ _tag: 'Ok', value: undefined })
   })
 
   it('selects provider-appropriate models from PULLD_MODEL_TIER and per-provider overrides', () => {
-    expect(resolveProviderModel('claude', { env: { PULLD_MODEL_TIER: 'standard' } })).toEqual({ _tag: 'Ok', value: 'claude-sonnet-5-5' })
-    expect(resolveProviderModel('claude', { env: { PULLD_MODEL_TIER: 'fast' } })).toEqual({ _tag: 'Ok', value: 'claude-haiku-5-5' })
+    expect(resolveProviderModel('claude', { env: { PULLD_MODEL_TIER: 'standard' } })).toEqual({ _tag: 'Ok', value: 'sonnet' })
+    expect(resolveProviderModel('claude', { env: { PULLD_MODEL_TIER: 'fast' } })).toEqual({ _tag: 'Ok', value: 'haiku' })
     expect(resolveProviderModel('codex', { env: { PULLD_MODEL_TIER: 'standard' } })).toEqual({ _tag: 'Ok', value: undefined })
     expect(resolveProviderModel('codex', { env: { PULLD_MODEL_TIER: 'fast' } })).toEqual({ _tag: 'Ok', value: undefined })
     expect(resolveProviderModel('codex', { env: { PULLD_MODEL_TIER: 'standard', PULLD_CODEX_MODEL: 'gpt-5.3-codex' } })).toEqual({ _tag: 'Ok', value: 'gpt-5.3-codex' })

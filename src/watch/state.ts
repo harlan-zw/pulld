@@ -6,6 +6,7 @@ import { err, isPlainObject, ok } from '../types.ts'
 /** How a finished review ended. The comment on GitHub holds the detail. */
 export type ReviewResult
   = | { _tag: 'Clear' }
+    | { _tag: 'NoChanges', reason?: string }
     | { _tag: 'Problems', count: number }
     | { _tag: 'Look', reason: string }
     | { _tag: 'Partial', reason: string }
