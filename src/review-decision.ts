@@ -45,17 +45,14 @@ interface Overview {
  * Read the newest observation of each problem first. Only use the previous
  * results carried by retries to fill gaps in the actual reviews.
  */
-function combineHistory(primary: ReviewResult, reviews: ReviewResult[]): ReviewResult {
-  if (reviews.length < 2)
+function combineHistory(primary: ReviewResult, reviews: ReviewResult[], raised: StoredProblem[]): ReviewResult {
+  if (reviews.length < 2 && !raised.length)
     return primary
   const problems = new Map<string, StoredProblem>()
-  let lost = 0
-  for (const review of reviews) {
-    lost = Math.max(lost, review.lostBlockers ?? 0)
-    for (const problem of review.problems) {
-      if (!problems.has(problem.id))
-        problems.set(problem.id, problem)
-    }
+  const lost = reviews.reduce((max, review) => Math.max(max, review.lostBlockers ?? 0), 0)
+  for (const problem of [...raised, ...reviews.flatMap(review => review.problems)]) {
+    if (!problems.has(problem.id))
+      problems.set(problem.id, problem)
   }
   return {
     ...primary,
@@ -112,13 +109,15 @@ export function selectOverview<T extends Overview>(comments: readonly T[], revis
   const blocking = blockers.find(item => item.finished?.result === 'dismiss') ?? blockers[0]
   const blocker = blocking?.comment
   const history = blocker ?? selected?.comment
-  // A partial review can raise a problem again. A progress update only
-  // repeats an older result, even when its comment was edited more recently.
-  const observations = attempts.flatMap(item => item.result?.partial ? [item.result] : [])
+  // A partial review can raise a problem again, but it cannot verify a fix.
+  // An edit in the same second does not prove which review came last.
+  const raised = attempts.flatMap(item => item.result?.partial && (!completed || item.time > completed.time)
+    ? item.result.problems.filter(problem => problem.state === 'open')
+    : [])
   const remembered = evidence.flatMap(item =>
-    item.finished && (item === selected || blocksMerge(item.finished)) ? [item.finished] : [])
+    item.finished && (item.full || item.result?.partial || item === selected || blocksMerge(item.finished)) ? [item.finished] : [])
   const previous = blocking?.finished
-    ? combineHistory(blocking.finished, [...observations, ...remembered])
+    ? combineHistory(blocking.finished, remembered, raised)
     : selected?.finished
   return { selected: selected?.comment, current: selected?.current, conflict, blocker, history, previous }
 }

@@ -103,6 +103,36 @@ describe('a problem with verified proof of a fix', () => {
       previousBlocker: { problems: expect.arrayContaining([open, other]) },
     })
   })
+
+  it.each([2, 4])('keeps a verified fix when partial review %i shares its timestamp', (id) => {
+    const partial = { ...overview(id, { ...original, partial: true }), updated_at: verified.updated_at }
+    expect(resolvePullRequestReview({ ...input, comments: [partial, verified] })).toMatchObject({
+      previousBlocker: { problems: expect.arrayContaining([fixed, other]) },
+    })
+  })
+
+  it('keeps a reopened blocker when a later partial retry carries an old fix', () => {
+    const retry = overview(4, { result: 'blocked', partial: true, problems: [fixed, other] })
+    expect(resolvePullRequestReview({ ...input, comments: [overview(3, original), retry] })).toMatchObject({
+      previousBlocker: { problems: expect.arrayContaining([open, other]) },
+    })
+  })
+
+  it('keeps a completed fix and a distinct blocker from a simultaneous partial review', () => {
+    const complete = overview(3, { result: 'ready', problems: [fixed] })
+    const partial = { ...overview(4, { result: 'blocked', partial: true, problems: [open, other] }), updated_at: complete.updated_at }
+    expect(resolvePullRequestReview({ ...input, comments: [partial, complete] })).toMatchObject({
+      previousBlocker: { problems: expect.arrayContaining([fixed, other]) },
+    })
+  })
+
+  it('retains a new finding from a partial review even when a later retry repeats a fix', () => {
+    const partial = overview(4, { ...original, partial: true })
+    const retry = overview(5, { result: 'blocked', partial: true, problems: [fixed, other] })
+    expect(resolvePullRequestReview({ ...input, comments: [verified, partial, retry] })).toMatchObject({
+      previousBlocker: { problems: expect.arrayContaining([open, other]) },
+    })
+  })
 })
 
 it('keeps a blocker across overlapping retries', () => {
