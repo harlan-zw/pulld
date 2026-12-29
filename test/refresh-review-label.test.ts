@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { runActionFromEnv } from '../src/action.ts'
 import { renderReview } from '../src/core/render.ts'
 import { stopWaiting } from '../src/core/update-checks.ts'
-import { canonicalReview, renderCanonicalReviewComment } from '../src/review-format.ts'
+import { canonicalReview, readFinishedReview, renderCanonicalReviewComment, renderWorkingStatusComment } from '../src/review-format.ts'
 import { rewordVisibleText } from './fixtures/reworded.ts'
 
 const repository = 'owner/repo'
@@ -84,7 +84,7 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
       if (path === '/pulls/47')
         return Response.json({ ...pr, draft: scenario === 'draft', state: scenario === 'closed' ? 'closed' : 'open', labels: [...labels].map(name => ({ name })) })
       if (path === '/issues/47/comments' && scenario.startsWith('partial blocker')) {
-        const body = renderCanonicalReviewComment({
+        const partial = renderCanonicalReviewComment({
           repository,
           prNumber: pr.number,
           headSha,
@@ -94,6 +94,9 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
           changesRequested: true,
           partial: { reason: 'The review stopped early.', failedCommit: scenario.endsWith('old head') ? mergeSha : headSha },
         })
+        const body = scenario.includes('retry')
+          ? renderWorkingStatusComment({ prNumber: pr.number, headSha, lastReviewedSha: headSha, previousReview: readFinishedReview(partial)! })
+          : partial
         return Response.json([comment, { ...comment, id: 92, body }])
       }
       if (path === '/issues/47/comments' && scenario.startsWith('reviews disagree')) {
@@ -158,7 +161,7 @@ async function refresh(scenario: string, initial: string = 'pulld:needs-review')
 }
 
 describe('review label refresh after CI', () => {
-  it.each(['reviews disagree', 'partial blocker'])('withdraws Ready for the current revision with %s', async (scenario) => {
+  it.each(['reviews disagree', 'partial blocker', 'partial blocker during retry'])('withdraws Ready for the current revision with %s', async (scenario) => {
     const { labels } = await refresh(scenario, 'pulld:ready')
     expect(labels).toEqual(new Set(['bug', 'pulld:review', 'pulld:needs-review']))
   })
@@ -168,6 +171,7 @@ describe('review label refresh after CI', () => {
     ['reviews disagree during repair', 'pulld:ready'],
     ['reviews disagree', 'pulld:blocked'],
     ['partial blocker on an old head', 'pulld:ready'],
+    ['partial blocker during retry on an old head', 'pulld:ready'],
   ] as const)('keeps the current labels when %s with %s', async (scenario, initial) => {
     expect((await refresh(scenario, initial)).writes).toEqual([])
   })

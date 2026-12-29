@@ -1,7 +1,7 @@
 import type { ReviewResult, StoredProblem } from './core/result.ts'
 import type { TrustedStateAuthorOptions } from './publisher/types.ts'
 import type { ReviewVerdict } from './review-format.ts'
-import { blocksMerge, hasRequestWithoutFinding, isFinished, readResultMarker } from './core/result.ts'
+import { blocksMerge, hasFailedPartial, hasRequestWithoutFinding, isFinished, readResultMarker } from './core/result.ts'
 import { githubId, githubObject } from './github-auth.ts'
 import { isReviewAuthor } from './publisher/types.ts'
 import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, formatOverviewMarker, readFinishedReview, readReviewResult } from './review-format.ts'
@@ -100,8 +100,8 @@ export function selectOverview<T extends Overview>(comments: readonly T[], revis
   })
   const selected = attempts[0] ?? completed
   // Partial reviews identify a failed check by commit, without certifying the revision.
-  const failedPartial = attempts.some(item => item.result?.partial && item.result.failedCommit
-    && item.result.failedCommit === revision.headSha && (!item.baseRef || !revision.baseRef || item.baseRef === revision.baseRef))
+  const failedPartial = attempts.some(item => hasFailedPartial(item.result, revision.headSha)
+    && (!item.baseRef || !revision.baseRef || item.baseRef === revision.baseRef))
   // A push invalidates readiness but leaves the last revision’s open problems.
   const prior = !verified && completed
     ? candidates.filter(item => item.full && item.head === completed.head

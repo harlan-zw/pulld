@@ -120,6 +120,11 @@ export function blocksMerge(review: ReviewResult | undefined): boolean {
   return review?.result === 'blocked' || review?.result === 'dismiss'
 }
 
+/** A retry keeps the failed check in the previous result until a review replaces it. */
+export function hasFailedPartial(review: ReviewResult | undefined, headSha: string | undefined): boolean {
+  return Boolean(headSha) && (review?.failedCommit === headSha || review?.previous?.failedCommit === headSha)
+}
+
 /** Check each review before combining its findings with another review's. */
 export function hasRequestWithoutFinding(review: ReviewResult): boolean {
   return review.result === 'blocked' && (review.requestWithoutFinding === true

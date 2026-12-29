@@ -115,7 +115,7 @@ import { resolveBuiltinAutomation } from './automations/index.ts'
 import { closedBlockers } from './core/closing.ts'
 import { allowsAutoMerge, endReview } from './core/ending.ts'
 import { replyQuestion } from './core/reply.ts'
-import { blocksMerge, isFinished } from './core/result.ts'
+import { blocksMerge, hasFailedPartial, isFinished } from './core/result.ts'
 import { asksWithoutProblem, CLOSED_REMARKS_PROMPT, EARLIER_PROBLEMS_PROMPT, hasOpenBlocker, isUncheckedBlocker, openProblems, priorFindingContext, settleProblems, withOpenProblems } from './core/settle.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
@@ -3121,8 +3121,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       openBlocker: hasEarlierBlocker(),
       autoMerge: 'nobody',
       atLimit: {
-        // A run that stopped halfway keeps the earlier result inside its own.
-        isPartial: [shown, shown?.previous].some(review => review?.failedCommit === options.headSha),
+        isPartial: hasFailedPartial(shown, options.headSha),
         isHistoryUnread: priorOverviewLookupFailed,
         isPolicyUnread: basePolicyUnverifiedReason !== undefined,
         requiresReview: repoConfig.classifierMode === 'enforce',
