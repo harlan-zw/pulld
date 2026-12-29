@@ -36,7 +36,9 @@ export type Missing
 /** Why nobody reviewed the change. `cause` and `remedy` are sentences for the reader. */
 export type Stop
   /** No machine takes it now. A later run can review it. */
-  = | { why: 'busy' | 'offline' | 'paused' | 'spent' | 'put off' }
+  = | { why: 'busy' | 'offline' | 'paused' | 'put off' }
+    /** The daily limit. `isKept`: only the part for changes with fewer reviews is left. */
+    | { why: 'spent', isKept?: true }
     /** The provider stopped this run. */
     | { why: 'limit', isConfirmed: boolean, retryAt?: string | undefined }
     /** The machine waits for the end of a limit that it met before. */

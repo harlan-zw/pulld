@@ -69,6 +69,11 @@ export interface Scenario {
   unreadableChecks?: boolean
   /** The one file that changes. */
   path?: string
+  /** How many lines of that file are new. */
+  lines?: number
+  title?: string
+  /** The number that a workflow sets for the queue. */
+  priority?: number
   /** What the daemon says about itself when it takes the job. */
   claim?: { checksEarlier?: true, asksEarlier?: true }
   /** The agent also asks for auto-merge, and the policy and the label allow it. */
@@ -127,7 +132,7 @@ function readSnapshot(archive: Uint8Array): SentFiles {
 }
 
 /** Runs one review on a fake GitHub and returns what a person would see. */
-export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b', fork, trustTier, withoutApp, service, unlistedFiles, unreadableSettings, refusesReview, history, dismissed, otherOverview }: Scenario) {
+export async function reviewPullRequest({ jobs, earlier, edit = comment => comment, policy = 'preset: balanced\n', autoMergeBy, botName, commentsFail, label, diff: largeDiff, checks, statuses = [], required = [], unreadableChecks, path: file = 'src/a.ts', lines = 1, title, priority, claim = {}, wantsAutoMerge, description, descriptionBefore = description, author: opener = { login: 'dev', type: 'User' }, askedBy, patch = '@@ -1 +1 @@\n-a\n+b', fork, trustTier, withoutApp, service, unlistedFiles, unreadableSettings, refusesReview, history, dismissed, otherOverview }: Scenario) {
   const { headSha, baseSha, baseBranch } = history ?? { headSha: HEAD, baseSha: BASE, baseBranch: 'main' }
   const hasCi = largeDiff !== undefined || checks !== undefined || history !== undefined
   const sent: SentFiles[] = []
@@ -159,6 +164,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
   const repository = { full_name: 'acme/app', ...(history ? { default_branch: 'main' } : {}) }
   const pull = (body = description): JsonObject => ({
     number: 7,
+    ...(title === undefined ? {} : { title }),
     ...(body === undefined ? {} : { body }),
     state: 'open',
     draft: false,
@@ -195,6 +201,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
           ? { eventName: 'check_run', eventPayload: { action: 'rerequested', check_run: { name: 'pulld / review', head_sha: headSha, pull_requests: [pull()] }, repository } }
           : { eventName: 'pull_request', eventPayload: { action: 'synchronize', number: 7, pull_request: pull(descriptionBefore), repository } }),
     ...(trustTier ? { trustTier } : {}),
+    ...(priority === undefined ? {} : { priority }),
     relayToken: 'static-client-token',
     skipSnapshot: largeDiff === undefined && !history,
     reportReview: true,
@@ -271,7 +278,7 @@ export async function reviewPullRequest({ jobs, earlier, edit = comment => comme
       if (path === '/pulls/7/files' && unlistedFiles)
         return Response.json({}, { status: 500 })
       if (path === '/pulls/7/files')
-        return Response.json([{ filename: file, status: 'modified', additions: 1, deletions: 1, patch }])
+        return Response.json([{ filename: file, status: 'modified', additions: lines, deletions: 1, patch }])
       if (refusesReview && body.body?.includes('Automated review') && !/\*\*(?:Reviewing now|Not reviewed|Please read this review in the logs)/.test(body.body))
         return Response.json({}, { status: 422 })
       if ((path === '/issues/7/comments' && method === 'POST') || (path === '/issues/comments/91' && method === 'PATCH'))

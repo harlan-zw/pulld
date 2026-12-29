@@ -227,6 +227,7 @@ import {
   renderWorkingStatusComment,
   UNCHECKED_PROBLEM_LABEL,
 } from './review-format.ts'
+import { countReviews, orderReview } from './review-order.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { changesOnlyDocs, decideSkip, publishSkip } from './skip-review.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
@@ -1351,6 +1352,8 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ? options.allowedOutputs
     : undefined
   let effectivePriority = options.priority
+  // Our workflows send 0 when nobody sets a number.
+  let chosenPriority = options.priority || undefined
   let effectiveContextJson: JsonObject | undefined = options.contextJson ? { ...options.contextJson } : undefined
   let outsideIssue = false
   let textLeftOut: string | undefined
@@ -1871,8 +1874,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
           ...(revertTarget.targetSha ? { targetSha: revertTarget.targetSha } : {}),
         },
       }
-      if (options.priority === undefined)
-        effectivePriority = Math.min(1000, (effectivePriority ?? 10) + 10)
     }
     else {
       const fixForwardTarget = prTitle || prBody ? detectFixForwardTarget(prTitle, prBody) : null
@@ -2235,7 +2236,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
       }
     }
     if (decision.priority !== undefined)
-      effectivePriority = decision.priority
+      effectivePriority = chosenPriority = decision.priority
     if (decision.agent) {
       automationAgent = decision.agent
       effectiveAgent = decision.agent
@@ -3459,6 +3460,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
         effectiveContextJson = { ...effectiveContextJson, remembered: memoryContext(memories) }
     }
 
+    const hasOpenBlocker = hasEarlierBlocker()
+    effectivePriority = chosenPriority === undefined
+      ? orderReview({ isAsked, hasOpenBlocker, reviews: countReviews(previousReview), floor: mergeRiskFloor })
+      : isAsked || hasOpenBlocker ? Math.max(chosenPriority, 0) : chosenPriority
+
     await reviewLabels?.set('pulld:working')
     if (effectivePostWorkingComment && !options.dryRun) {
       workingRunMarker = `<!-- pulld:working-run:${options.headSha.trim().slice(0, 12)}:${randomUUID().slice(0, 8)} -->`
@@ -4046,6 +4052,11 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     })
   }
 
+  const securityPassRequired = trigger === 'pr_review'
+    && pendingSecurityPass !== undefined
+    && !options.isSecurityPass
+    && options.dedicatedSecurityPass !== false
+    && (allowedOutputs.includes('post_review') || allowedOutputs.includes('enable_auto_merge'))
   const jobSpec: JobSpec = {
     id: jobId,
     repo: {
@@ -4078,6 +4089,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     ...(allowedOutputs.includes('post_review') ? { readsPartialReview: true } : {}),
     ...(hasEarlierProblems ? { hasEarlierProblems: true } : {}),
     ...(memories.length > 0 ? { hasMemories: true } : {}),
+    ...(securityPassRequired ? { needsSecurityPass: true } : {}),
   }
 
   const registrationBody = JSON.stringify(jobSpec)
@@ -5422,11 +5434,6 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
   let skippedRepairReason: string | undefined
   let unsafeMerge: string | undefined
 
-  const securityPassRequired = trigger === 'pr_review'
-    && pendingSecurityPass !== undefined
-    && !options.isSecurityPass
-    && options.dedicatedSecurityPass !== false
-    && (allowedOutputs.includes('post_review') || allowedOutputs.includes('enable_auto_merge'))
   const missSecurityCheck = (part: Omit<Extract<Missing, { part: 'security check' }>, 'part'>) => {
     missing.push({ part: 'security check', ...part })
     log(`[pulld] system: Warning: ${part.why}; withholding review verdict and auto-merge.`)
@@ -5947,6 +5954,7 @@ async function runActionWithContext(options: RunActionOptions, generated?: PullR
     const coverage: SafePublisherOptions['coverage'] = trigger === 'pr_review' && postReviewProposal && capturedDiff && verifiedReviewInputs && completeFileList && verifiedPolicyBaseSha && !basePolicyUnverifiedReason
       ? {
           full: newLines ? { commit: newLines.last.full.commit, since: newLines.last.full.since + 1 } : { commit: options.headSha, since: 0 },
+          reviews: countReviews(previousReview) + 1,
           settings: reviewSettings,
           covers: {
             head: options.headSha,

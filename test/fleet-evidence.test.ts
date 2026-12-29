@@ -91,6 +91,7 @@ describe('fleet evidence', () => {
       baseSha: base.sha,
       baseRef: base.ref,
       reason: 'provider_capacity',
+      priority: 11,
     }])
     expect(result.needsYouPrs).toEqual([])
     expect(result.body).toContain('Retry')

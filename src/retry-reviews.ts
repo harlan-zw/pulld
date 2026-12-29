@@ -3,6 +3,7 @@ import type { FleetDigestOptions, FleetDigestResult } from './fleet.ts'
 import type { ServiceExecFn } from './service.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
+import { canWait, keptStarts } from './review-order.ts'
 import { isPlainObject, ok } from './types.ts'
 
 /** A review can start a second job for its security check. */
@@ -36,8 +37,8 @@ export interface RunReviewRetriesOptions extends Pick<FleetDigestOptions, 'token
 }
 
 /** How many reviews this machine can start now, or why it can start none. */
-function readRoom(daemon: DaemonControlStatus): { reviews: number, reason: string } {
-  const none = (reason: string) => ({ reviews: 0, reason })
+function readRoom(daemon: DaemonControlStatus): { reviews: number, /** Of those, how many may go to a review that can wait. */ thatCanWait: number, reason: string } {
+  const none = (reason: string) => ({ reviews: 0, thatCanWait: 0, reason })
   const lane = daemon.lanes.review
   if (!daemon.connected || daemon.draining)
     return none('The daemon of this machine is not connected.')
@@ -49,8 +50,9 @@ function readRoom(daemon: DaemonControlStatus): { reviews: number, reason: strin
     return none('No AI program on this machine is ready for a review.')
   if (lane.maxJobsPerDay !== null && lane.maxJobsPerDay - lane.todayCount < JOBS_PER_REVIEW)
     return none('The reviews for today are used up.')
-  const leftToday = lane.maxJobsPerDay === null ? Infinity : Math.floor((lane.maxJobsPerDay - lane.todayCount) / JOBS_PER_REVIEW)
-  return { reviews: Math.max(0, Math.min(leftToday, lane.maxConcurrency - lane.active, daemon.maxConcurrency - daemon.activeJobs)), reason: 'This machine is busy. The next retry can start it.' }
+  const max = lane.maxJobsPerDay
+  const room = (kept: number) => Math.max(0, Math.min(max === null ? Infinity : Math.floor((max - kept - lane.todayCount) / JOBS_PER_REVIEW), lane.maxConcurrency - lane.active, daemon.maxConcurrency - daemon.activeJobs))
+  return { reviews: room(0), thatCanWait: room(max === null ? 0 : keptStarts(max)), reason: 'This machine is busy. The next retry can start it.' }
 }
 
 function readRunId(repo: string, runUrl: string | undefined): string | undefined {
@@ -88,13 +90,16 @@ export async function runReviewRetries({ repos, daemon, exec, dryRun: isDryRun =
     return digest
   const room = readRoom(daemon)
   const entries: RetryEntry[] = []
-  let left = room.reviews
-  for (const retry of digest.value.retryablePrs) {
-    const { status, reason } = left > 0
-      ? await startAgain(exec, retry, isDryRun)
-      : { status: 'waiting' as const, reason: room.reason }
+  let started = 0
+  // A second start of a run counts as a person who asks, so the part that the daemon keeps must hold here too.
+  for (const retry of digest.value.retryablePrs.toSorted((a, b) => b.priority - a.priority)) {
+    const { status, reason } = started >= room.reviews
+      ? { status: 'waiting' as const, reason: room.reason }
+      : canWait(retry.priority) && started >= room.thatCanWait
+        ? { status: 'waiting' as const, reason: 'The last reviews of today are kept for changes with fewer reviews.' }
+        : await startAgain(exec, retry, isDryRun)
     if (status === 'started' || status === 'would_start')
-      left--
+      started++
     entries.push({ repo: retry.repo, prNumber: retry.prNumber, status, reason, ...(retry.runUrl ? { runUrl: retry.runUrl } : {}) })
   }
   return ok({ ok: entries.every(entry => entry.status !== 'failed'), entries, warnings: digest.value.warnings })

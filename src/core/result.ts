@@ -37,6 +37,8 @@ export interface ReviewResult {
   words?: string
   /** The last review that read the whole change, and how many smaller ones came after it. */
   full?: { commit: string, since: number }
+  /** How many reviews of this pull request finished, with this one. */
+  reviews?: number
   /** A hash of the rules, settings and model that reviewed. Another hash asks for a full review. */
   settings?: string
   /** The commits that this review covers. `isSecurityChecked`: a separate security check read the change too. */
@@ -237,6 +239,7 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
     ...(typeof value.about === 'string' ? { about: value.about } : {}),
     ...(typeof value.words === 'string' ? { words: value.words } : {}),
     ...(isFullReview(value.full) ? { full: { commit: value.full.commit, since: value.full.since } } : {}),
+    ...(Number.isSafeInteger(value.reviews) && Number(value.reviews) > 0 ? { reviews: value.reviews as number } : {}),
     ...(typeof value.settings === 'string' && /^[a-f\d]{64}$/.test(value.settings) ? { settings: value.settings } : {}),
     ...parseCoverage(value),
     ...(typeof value.runUrl === 'string' ? { runUrl: value.runUrl } : {}),

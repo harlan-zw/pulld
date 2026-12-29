@@ -34,6 +34,7 @@
 | no machine may take this one | ⚪ Not reviewed. The review could not start. | red | red | none | off | incomplete, failed |
 | reviews are paused | ⚪ Not reviewed yet. Reviews are paused here. | grey | green | none | off | skipped, deferred, try again |
 | the reviews of today are used up | ⚪ Not reviewed yet. The reviews for today are used up. | grey | green | none | off | skipped, deferred, try again |
+| the last reviews of today are for other changes | ⚪ Not reviewed yet. The last reviews of today are kept for changes with fewer reviews. | grey | green | none | off | skipped, deferred, try again |
 | the machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | skipped, deferred, try again |
 | the machine put it off | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | red | red | none | off | skipped, deferred, try again |
 | a plan limit | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | incomplete, provider_capacity, try again |
@@ -84,6 +85,7 @@
 | no machine may take this one | ⚪ Not reviewed. The review could not start. | no check | red | none | off | incomplete, failed |
 | reviews are paused | ⚪ Not reviewed yet. Reviews are paused here. | no check | green | none | off | skipped, deferred, try again |
 | the reviews of today are used up | ⚪ Not reviewed yet. The reviews for today are used up. | no check | green | none | off | skipped, deferred, try again |
+| the last reviews of today are for other changes | ⚪ Not reviewed yet. The last reviews of today are kept for changes with fewer reviews. | no check | green | none | off | skipped, deferred, try again |
 | the machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | no check | green | none | off | skipped, deferred, try again |
 | the machine put it off | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | no check | red | none | off | skipped, deferred, try again |
 | a plan limit | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | no check | green | none | off | incomplete, provider_capacity, try again |
@@ -134,6 +136,7 @@
 | no machine may take this one | ⚪ Not reviewed. The review could not start. | red | red | pulld:blocked | off | incomplete, failed |
 | reviews are paused | ⚪ Not reviewed yet. Reviews are paused here. | red | red | pulld:blocked | off | skipped, deferred, try again |
 | the reviews of today are used up | ⚪ Not reviewed yet. The reviews for today are used up. | red | red | pulld:blocked | off | skipped, deferred, try again |
+| the last reviews of today are for other changes | ⚪ Not reviewed yet. The last reviews of today are kept for changes with fewer reviews. | red | red | pulld:blocked | off | skipped, deferred, try again |
 | the machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | red | red | pulld:blocked | off | skipped, deferred, try again |
 | the machine put it off | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | red | red | pulld:blocked | off | skipped, deferred, try again |
 | a plan limit | The earlier comment stays, with a note. | red | red | pulld:blocked | off | incomplete, provider_capacity, try again |
@@ -184,6 +187,7 @@
 | no machine may take this one | ⚪ Not reviewed. The review could not start. | red | red | none | off | incomplete, failed |
 | reviews are paused | ⚪ Not reviewed yet. Reviews are paused here. | grey | green | none | off | skipped, deferred, try again |
 | the reviews of today are used up | ⚪ Not reviewed yet. The reviews for today are used up. | grey | green | none | off | skipped, deferred, try again |
+| the last reviews of today are for other changes | ⚪ Not reviewed yet. The last reviews of today are kept for changes with fewer reviews. | grey | green | none | off | skipped, deferred, try again |
 | the machine waits for its plan | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | skipped, deferred, try again |
 | the machine put it off | ⚪ Not reviewed yet. The machine that runs reviews here is busy. | red | red | none | off | skipped, deferred, try again |
 | a plan limit | ⚪ Not reviewed. The plan that runs reviews here reached its limit. | grey | green | none | off | incomplete, provider_capacity, try again |

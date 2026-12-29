@@ -639,7 +639,7 @@ export function renderReview(report: ReviewReport, label: string, options: { lab
 
 export interface NotReviewed {
   /** `unposted`: the review finished, and GitHub did not take our comment. */
-  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'spent' | 'limit' | 'skipped' | 'declined' | 'failed' | 'unposted'
+  state: 'reviewing' | 'waiting' | 'busy' | 'paused' | 'spent' | 'kept' | 'limit' | 'skipped' | 'declined' | 'failed' | 'unposted'
   /** Why the author wants no review, in their own words. */
   reason?: string
   /** Another reason than the author. */
@@ -708,6 +708,7 @@ export function renderNotReviewed(input: NotReviewed, label: string): string {
     ],
     busy: ['Not reviewed yet. The machine that runs reviews here is busy.', effect, `${forCommit}${again('run it again')} later.`],
     spent: ['Not reviewed yet. The reviews for today are used up.', effect, `${forCommit}${again('run it again')} tomorrow.`],
+    kept: ['Not reviewed yet. The last reviews of today are kept for changes with fewer reviews.', effect, `${forCommit}${again('run it again')}. A person who asks goes first.`],
     paused: ['Not reviewed yet. Reviews are paused here.', effect, `${forCommit}turn reviews on. Then ${again('run it again')}.`],
     limit: [
       `Not reviewed. The ${plan ? `${plan} plan` : 'plan'} that runs reviews here reached its limit.`,
