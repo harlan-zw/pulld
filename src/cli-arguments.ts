@@ -1044,9 +1044,10 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       const repository = tokens.value.values.get('--repo')?.trim()
       if (repository !== undefined && parseRepositoryName(repository)._tag === 'Err')
         return err({ _tag: 'Configuration', message: 'Option --repo needs a name such as owner/name.' })
-      const botName = tokens.value.values.get('--bot-name')?.trim()
-      if (botName !== undefined && !/^[a-z\d][\w-]*\[bot\]$/i.test(botName))
-        return err({ _tag: 'Configuration', message: 'Option --bot-name needs the name of an App, such as "my-app[bot]".' })
+      const botNameRes = readBotName(tokens.value.values)
+      if (botNameRes._tag === 'Err')
+        return botNameRes
+      const botName = botNameRes.value
       return ok({
         _tag: 'Ui',
         ...(repository ? { repository } : {}),
@@ -1076,6 +1077,13 @@ export interface ParsedDigestArgs {
   ownerFilter?: string
   json: boolean
   help: boolean
+}
+
+function readBotName(values: ReadonlyMap<string, string>): Result<string | undefined, TaskFailure> {
+  const botName = values.get('--bot-name')?.trim()
+  return botName === undefined || /^[a-z\d][\w-]*\[bot\]$/i.test(botName)
+    ? ok(botName)
+    : err({ _tag: 'Configuration', message: 'Option --bot-name needs the name of an App, such as "my-app[bot]".' })
 }
 
 export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigestArgs, TaskFailure> {
@@ -1122,6 +1130,37 @@ export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigest
     ...(ownerFilter !== undefined ? { ownerFilter } : {}),
     json: tokens.value.booleans.has('--json'),
     help: tokens.value.booleans.has('--help'),
+  })
+}
+
+export interface ParsedRetryArgs {
+  repos?: string
+  botName?: string
+  socketPath?: string
+  dryRun: boolean
+  json: boolean
+  help: boolean
+}
+
+export function parseRetryCliArgs(args: readonly string[]): Result<ParsedRetryArgs, TaskFailure> {
+  const tokens = tokenizeArgs(args, new Set(['--repos', '--bot-name', '--socket']), new Set(['--dry-run', '--json']))
+  if (tokens._tag === 'Err')
+    return tokens
+  const { positionals, values, booleans } = tokens.value
+  if (positionals.length > 0)
+    return err({ _tag: 'Configuration', message: `Unexpected argument for retry: ${positionals[0]}.` })
+  const repos = values.get('--repos')
+  const socketPath = values.get('--socket')
+  const botName = readBotName(values)
+  if (botName._tag === 'Err')
+    return botName
+  return ok({
+    ...(repos !== undefined ? { repos } : {}),
+    ...(botName.value ? { botName: botName.value } : {}),
+    ...(socketPath !== undefined ? { socketPath } : {}),
+    dryRun: booleans.has('--dry-run'),
+    json: booleans.has('--json'),
+    help: booleans.has('--help'),
   })
 }
 
@@ -1579,6 +1618,21 @@ Usage:
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--outcomes] [--outcome-window-days 1..90] [--outcome-max-pages 1..10] [--inherit-org-policy] [--codeowners] [--owner @team] [--dry-run] [--json]
 `
 
+export const RETRY_HELP_TEXT = `pulld retry: Start the reviews that no machine had room for
+
+It reads the open pull requests, and starts only as many reviews as this machine can do now.
+Run it on the machine that reviews, for example every ten minutes. GitHub Actions does the work.
+It needs the GitHub CLI, signed in as a person who can run Actions there.
+
+Usage:
+  pulld retry --repos owner/repo,... [--bot-name NAME] [--socket PATH] [--dry-run] [--json]
+
+Options:
+  --repos <list>      Repositories to look at. Default: PULLD_FLEET_REPOS
+  --bot-name <name>   The App that writes your reviews, such as "my-app[bot]"
+  --dry-run           Say what would start, and start nothing
+`
+
 export const ONBOARD_HELP_TEXT = `pulld onboard: Configure GitHub Actions variables, secrets, and zero-touch workflows for a repository
 
 Usage:
@@ -1621,6 +1675,7 @@ Usage:
   pulld onboard <owner/repo> --review-only --dir . [--public-key KEY] [--relay-url URL] [--dry-run] [--json]
   pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--monitors CSV] [--pr-conformance] [--fork-commands] [--mark-sensitive] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
+  pulld retry --repos owner/repo,... [--bot-name NAME] [--socket PATH] [--dry-run] [--json]
   pulld start [--relay URL] [--token TOKEN] [--secrets-file PATH] [--profile PATH] [--pool NAME] [--concurrency N] [--daemon-id ID] [--socket PATH] [--no-control-socket] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]
   pulld status [--review-budget STARTS] [--socket PATH] [--relay URL] [--token TOKEN] [--json]
   pulld pause [patch|review|all] [--socket PATH] [--json]

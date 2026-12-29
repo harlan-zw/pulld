@@ -96,7 +96,8 @@ export interface FleetTrackingIssue {
 export interface FleetDigestResult {
   body: string
   needsYouPrs: NeedsYouPullRequestInput[]
-  retryablePrs: (ReviewRetry & { repo: string, prNumber: number })[]
+  /** `runUrl` is the GitHub Actions run that wrote the comment. */
+  retryablePrs: (ReviewRetry & { repo: string, prNumber: number, runUrl?: string })[]
   /** Resolved CODEOWNERS handles keyed by `owner/repo#prNumber` when CODEOWNERS rules matched. */
   prOwners?: Record<string, string[]>
   trackingIssues: FleetTrackingIssue[]
@@ -552,7 +553,8 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
         ? reviewRetryForRevision(latestOverviewBody, { headSha, baseSha, baseRef: base })
         : undefined
       if (retry) {
-        retryablePrs.push({ repo, prNumber, ...retry })
+        const runUrl = readReviewResult(latestOverviewBody!)?.runUrl
+        retryablePrs.push({ repo, prNumber, ...retry, ...(runUrl ? { runUrl } : {}) })
         followUp(`Retry the review when capacity returns (\`${retry.reason}\`).`)
         continue
       }
