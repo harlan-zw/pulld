@@ -25,6 +25,7 @@ const CREDENTIAL_EXACT_NAMES = new Set([
   'secrets.yaml',
   'secrets.yml',
   'daemon.env',
+  'watch.env',
 ])
 
 const CREDENTIAL_DIR_SEGMENTS = new Set([
