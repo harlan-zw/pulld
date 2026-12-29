@@ -152,12 +152,14 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
   }
 }
 
-/** Reads the running watcher's unique instance id from its socket, or undefined when none answers. */
-export async function readWatchInstanceId(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+/** Reads the running watcher's unique instance id and pid from its socket, or undefined when none answers. */
+export async function readWatchIdentity(env: NodeJS.ProcessEnv): Promise<{ id: string, pid: number } | undefined> {
   const answer = await requestControl({ path: watchPaths(env).socket, command: 'identity', args: {}, timeoutMs: 2000 })
   if (answer?._tag !== 'Ok' || !answer.value || typeof answer.value !== 'object' || Array.isArray(answer.value))
     return undefined
-  return typeof answer.value.id === 'string' ? answer.value.id : undefined
+  if (typeof answer.value.id !== 'string' || typeof answer.value.pid !== 'number')
+    return undefined
+  return { id: answer.value.id, pid: answer.value.pid }
 }
 
 /** Asks the running watcher, or reads what the last one left. Undefined means that nobody ever watched here. */

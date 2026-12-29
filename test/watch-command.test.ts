@@ -324,6 +324,29 @@ Reviews stop when you log out of this machine. To keep them on, run:
     expect(output.err).toBe('Pulldemon already watches in another terminal. Stop it there with Ctrl+C, then try again.\n')
   })
 
+  it('refuses when the socket PID does not match the PID started by the service manager', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const { output, code } = install(['acme/app', '--install'], {
+      deps: {
+        exec: async (command, argv, execOptions) => {
+          if (command === 'gh')
+            return runProgram(command, argv, execOptions)
+          ran.push([command, ...argv].join(' '))
+          if (argv.includes('restart'))
+            watch()
+          if (argv.includes('show'))
+            return { exitCode: 0, stdout: `${process.pid + 999}\n`, stderr: '' }
+          return { exitCode: 0, stdout: command === 'loginctl' ? 'Linger=no\n' : '', stderr: '' }
+        },
+      },
+    })
+    await until(() => ran.some(line => line.includes('systemctl --user show')))
+    vi.setSystemTime(Date.now() + 60_000)
+    expect(await code).toBe(1)
+    vi.useRealTimers()
+    expect(output.err).toBe('Pulldemon already watches in another terminal. Stop it there with Ctrl+C, then try again.\n')
+  })
+
   it('preserves previous watch settings when service installation fails', async () => {
     const settingsPath = join(github.root, 'pulld/watch.json')
     await mkdir(join(github.root, 'pulld'), { recursive: true })

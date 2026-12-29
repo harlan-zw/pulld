@@ -7,9 +7,9 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { localProfilePath } from '../local-readiness.ts'
 import { loadDaemonProfile } from '../profile.ts'
 import { err, ok } from '../types.ts'
-import { readWatchInstanceId } from '../watch.ts'
+import { readWatchIdentity } from '../watch.ts'
 import { createPullRequestPoller } from './github.ts'
-import { installWatchService, isWatchServiceInstalled, serviceEnvironment, uninstallWatchService, watchLogCommand } from './service.ts'
+import { installWatchService, isWatchServiceInstalled, readWatchServicePid, serviceEnvironment, uninstallWatchService, watchLogCommand } from './service.ts'
 import { watchPaths, writeWatchSettings } from './settings.ts'
 import { createReadyCheck, explainNotReady, readRequestedSettings, runProgram } from './setup.ts'
 import { AI_RULE } from './text.ts'
@@ -62,13 +62,15 @@ export async function installWatch(options: InstallWatchOptions): Promise<Result
     return planned._tag === 'Err' ? planned : ok(formatPlan(planned.value))
   }
 
-  const beforeId = await readWatchInstanceId(options.env)
-  if (!isWatchServiceInstalled(service) && beforeId !== undefined)
+  if (!isWatchServiceInstalled(service) && await readWatchIdentity(options.env) !== undefined)
     return refuse('Pulldemon already watches in another terminal. Stop it there with Ctrl+C, then try again.')
   const { repositories } = settings.value
   const checked = await checkBackground(options, repositories)
   if (checked._tag === 'Err')
     return checked
+  const before = await readWatchIdentity(options.env)
+  if (!isWatchServiceInstalled(service) && before !== undefined)
+    return refuse('Pulldemon already watches in another terminal. Stop it there with Ctrl+C, then try again.')
   const settingsPath = watchPaths(options.env).settings
   const previousSettings = existsSync(settingsPath) ? readFileSync(settingsPath, 'utf8') : undefined
   let rolledBack = false
@@ -81,8 +83,15 @@ export async function installWatch(options: InstallWatchOptions): Promise<Result
     else
       rmSync(settingsPath, { force: true })
   }
-  writeWatchSettings(settingsPath, settings.value)
-  const installed = await installWatchService({ ...service, onRollback: restoreSettings })
+  let installed: Result<InstalledWatchService, TaskFailure>
+  try {
+    writeWatchSettings(settingsPath, settings.value)
+    installed = await installWatchService({ ...service, onRollback: restoreSettings })
+  }
+  catch (error) {
+    restoreSettings()
+    throw error
+  }
   if (installed._tag === 'Err') {
     restoreSettings()
     return installed
@@ -90,11 +99,18 @@ export async function installWatch(options: InstallWatchOptions): Promise<Result
 
   const deadline = Date.now() + (options.startWaitMs ?? START_WAIT_MS)
   for (;;) {
-    const currentId = await readWatchInstanceId(options.env)
-    if (currentId !== undefined && currentId !== beforeId)
+    const [current, servicePid] = await Promise.all([readWatchIdentity(options.env), readWatchServicePid(service)])
+    const ownsSocket = current !== undefined && (
+      servicePid._tag === 'Running'
+        ? current.pid === servicePid.pid
+        : servicePid._tag === 'Unknown' && current.id !== before?.id
+    )
+    if (ownsSocket)
       break
     if (Date.now() > deadline) {
-      return currentId !== undefined && currentId === beforeId
+      if (previousSettings !== undefined)
+        restoreSettings()
+      return current !== undefined
         ? refuse('Pulldemon already watches in another terminal. Stop it there with Ctrl+C, then try again.')
         : refuse(`The background service is installed, but it did not start.\n\nSee why:\n  ${watchLogCommand(service)}`)
     }
