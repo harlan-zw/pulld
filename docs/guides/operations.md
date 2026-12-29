@@ -36,6 +36,21 @@ A failed retry can carry a `previousBlocker`. It still needs attention.
 If trusted reviews disagree, the result is `unverified`.
 Read the revision again before acting. Check CI and merge requirements separately.
 
+An unfinished review can include `capacityReason` when the retry marker matches the head commit, base commit and branch.
+Use it to explain the delay. Keep any `previousBlocker` open.
+
+| Reason | Why the review stopped |
+| --- | --- |
+| `daily_budget` | The daily review limit ran out. |
+| `paused` | Reviews were paused. |
+| `plan_limit` | The agent plan reached its limit. |
+| `daemon_busy` | The review machine was busy. |
+| `daemon_offline` | The review machine was offline. |
+| `provider_capacity` | The agent provider reached a limit. |
+| `deferred` | The machine deferred the review without recording a more specific reason. |
+
+An absent reason gives no evidence of a capacity problem. Never start another review from this field alone.
+
 To see what happened to a blocked review, also pass `checkRun`.
 Use the latest `pulld / review` check from the configured App on this commit.
 If the check is still running, wait for it to finish.

@@ -1465,6 +1465,12 @@ export type WorkingReviewComment = AttributionFooterOptions & {
   retry?: ReviewRetry
 }
 
+const deferredReasons = {
+  spent: 'daily_budget',
+  paused: 'paused',
+  limit: 'plan_limit',
+} as const
+
 /** Keep the last completed review markers until a new verdict replaces the temporary status. */
 export function renderWorkingStatusComment(input: WorkingReviewComment): string {
   const runUrl = sanitizeHttpsUrl(input.runUrl) ?? undefined
@@ -1475,7 +1481,16 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
     ...(input.retry ? [formatReviewRetryMarker(input.retry)] : []),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    formatResultMarker({ result, problems: [], ...(status.state === 'declined' && input.headSha ? { skippedCommit: input.headSha, ...(status.skippedFor ? { skippedFor: status.skippedFor } : {}) } : {}), ...(runUrl ? { runUrl } : {}), ...(input.previousReview ? { previous: input.previousReview } : {}) }),
+    formatResultMarker({
+      result,
+      problems: [],
+      ...(result === 'deferred' && (status.state === 'spent' || status.state === 'paused' || status.state === 'limit')
+        ? { deferredReason: deferredReasons[status.state] }
+        : {}),
+      ...(status.state === 'declined' && input.headSha ? { skippedCommit: input.headSha, ...(status.skippedFor ? { skippedFor: status.skippedFor } : {}) } : {}),
+      ...(runUrl ? { runUrl } : {}),
+      ...(input.previousReview ? { previous: input.previousReview } : {}),
+    }),
     renderNotReviewed({
       ...status,
       program: programName(input),
