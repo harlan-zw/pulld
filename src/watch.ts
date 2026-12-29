@@ -114,8 +114,9 @@ export async function runWatchCommand(options: WatchCommandOptions): Promise<Res
     const exec: OnboardExecFn = options.exec ?? ((command, args, execOptions) => runProgram(command, args, { ...execOptions, signal: stop.signal }))
     if (ready._tag === 'Err') {
       print(`Can't review yet. ${explainNotReady(ready.error)}\nPulldemon checks again before each review.\n\n`)
-      // Nobody reads the log of a background service, so `status` must say it too.
-      watched.pause = { kind: 'login', reason: explainNotReadyBriefly(ready.error), until: Date.now() + LOGIN_RETRY_MS }
+      // Nobody reads the log of a background service, so `status` must say it too. Keep a saved plan-limit pause intact.
+      if (!(watched.pause?.kind === 'limit' && watched.pause.until > Date.now()))
+        watched.pause = { kind: 'login', reason: explainNotReadyBriefly(ready.error), until: Date.now() + LOGIN_RETRY_MS }
     }
 
     const readOwner = createOwnerReader({

@@ -956,6 +956,7 @@ const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
   '.gnupg',
   '.config/gh',
   '.config/pulld/daemon.env',
+  '.config/pulld/watch.env',
   '.config/pulld/e2ee.key',
   '.git-credentials',
   '.gitconfig',
