@@ -57,6 +57,8 @@ function describeResult(result: ReviewResult, when?: string): string {
   switch (result._tag) {
     case 'Clear':
       return `No problems found${when ? `, ${when}` : ''}.`
+    case 'NoChanges':
+      return result.reason ? `No changes to review${when ? `, ${when}` : ''}. ${sentence(result.reason)}` : `No changes to review${when ? `, ${when}` : ''}.`
     case 'Problems':
       return `Fix ${count(result.count, 'problem')}.${when ? ` Reviewed ${when}.` : ''}`
     case 'Look':
@@ -122,7 +124,9 @@ function describe(entry: WatchedPullRequest, state: WatchState, { live, now }: {
         return 'Reviewed, but the comment is not on GitHub yet. Waiting for GitHub to answer.'
       return `Reviewed, but the comment is not on GitHub yet. ${sentence(progress.reason)}${live ? ` Next try ${progress.retryAt > now ? `at ${formatTime(progress.retryAt, now)}` : 'within a minute'}.` : ''}`
     case 'Reviewed':
-      return `${describeResult(progress.result, ago(progress.at, now))}${progress.commentUrl ? '' : ' It closed before the comment was posted.'}`
+      return progress.result._tag === 'NoChanges'
+        ? `${describeResult(progress.result, ago(progress.at, now))} No comment needed.`
+        : `${describeResult(progress.result, ago(progress.at, now))}${progress.commentUrl ? '' : ' It closed before the comment was posted.'}`
     case 'NotReviewed':
       return `Not reviewed. ${sentence(progress.reason)}${progress.cause === 'closed' ? '' : `\nTry again: npx pulldemon review ${entry.url} --post`}`
     case 'Skipped':

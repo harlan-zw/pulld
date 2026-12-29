@@ -34,11 +34,13 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
-import { isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
+import { comparableName, isAgentProgram, isAgentSettingsName, withoutInstructionImports } from './agent-files.ts'
 import { hideHomeFolder } from './drivers/errors.ts'
-import { isGitFolder, isGitHeadFile, withExplicitGitFolders } from './git-folders.ts'
+import { isGitFolder, isGitHeadFile, removeNestedRepositories, withExplicitGitFolders } from './git-folders.ts'
 import { SEATBELT_SHELL_REASON } from './job-refusal.ts'
+import { machineEnv, machineProgram } from './machine-program.ts'
 import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
+import { projectGitEnv } from './project-git.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { isReviewInstructionPath } from './snapshot.ts'
 import { err, isPlainObject, ok } from './types.ts'
@@ -237,7 +239,7 @@ const BWRAP_SYSTEM_RO_BINDS: readonly string[] = [
   '/etc/ld.so.cache',
 ]
 
-const STRIPPED_WORKSPACE_ENTRIES = new Set<string>(['.gitmodules', '.env'])
+const STRIPPED_WORKSPACE_ENTRIES = new Set<string>(['.git', '.gitmodules', '.env'])
 
 function normalizePosix(value: string): string {
   const replaced = value.replace(/\\/g, '/')
@@ -512,7 +514,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
       return ok('bwrap')
     return err({
       _tag: 'Configuration',
-      message: 'Bubblewrap (bwrap) is not available on this host. Install bubblewrap, or set PULLD_OUTER_SANDBOX=1 inside a container.',
+      message: 'Bubblewrap did not start a sandbox. Run "pulldemon doctor" to see why, and how to fix it.',
     })
   }
 
@@ -942,7 +944,7 @@ export function buildBwrapCommand(
   bwrapArgs.push('--chdir', resolvedWorkspace, '--', linked?.target ?? command, ...args)
 
   return {
-    command: 'bwrap',
+    command: machineProgram('bwrap', hostEnv.PATH),
     args: bwrapArgs,
     env: nextEnv,
   }
@@ -954,6 +956,7 @@ const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
   '.gnupg',
   '.config/gh',
   '.config/pulld/daemon.env',
+  '.config/pulld/watch.env',
   '.config/pulld/e2ee.key',
   '.git-credentials',
   '.gitconfig',
@@ -1603,7 +1606,7 @@ export function buildDockerCommand(
   dockerArgs.push('-w', DOCKER_GUEST_WORKSPACE_DIR, '--entrypoint', translatedCommand, image, ...translatedArgs)
 
   return {
-    command: 'docker',
+    command: machineProgram('docker', env.PATH),
     args: dockerArgs,
     env: translatedEnv,
   }
@@ -1611,7 +1614,7 @@ export function buildDockerCommand(
 
 function buildIsolatedGitEnv(): Record<string, string> {
   const clean: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(machineEnv(projectGitEnv(process.env)))) {
     if (value === undefined)
       continue
     if (
@@ -1672,6 +1675,7 @@ async function initSealedBaselineGit(
 
   // Keep workspaceDir completely free of .git so agents can never tamper with repository config.
   await rm(join(resolvedWorkspace, '.git'), { recursive: true, force: true })
+  await removeNestedRepositories(resolvedWorkspace)
   await rm(resolvedGitDir, { recursive: true, force: true })
   await mkdir(resolvedGitDir, { recursive: true, mode: 0o700 })
 
@@ -1756,6 +1760,17 @@ export async function captureWorkspaceDiff(
   if (!existsSync(resolvedGitDir) || !GIT_SHA40_RE.test(baseline.baseSha))
     return ok('')
 
+  // A repository inside the project is part of the project, so its files belong in the diff.
+  const plain = await removeNestedRepositories(resolvedWorkspace).then(
+    () => ok(undefined),
+    (error: unknown) => err<TaskFailure>({
+      _tag: 'Transient',
+      message: `Failed to read the workspace for diff capture: ${error instanceof Error ? error.message : String(error)}`,
+    }),
+  )
+  if (plain._tag === 'Err')
+    return plain
+
   // Copy the sealed baseline index to a fresh temporary index so diff capture is read-only
   // against the sealed gitDir and never reads agent-writable workspaceDir/.git/config.
   const baselineIndexPath = join(resolvedGitDir, 'index')
@@ -1817,6 +1832,7 @@ export async function captureWorkspaceDiff(
         'diff',
         '--no-ext-diff',
         '--no-textconv',
+        '--ignore-submodules=all',
         baseline.baseSha,
         '--',
         '.',
@@ -1954,7 +1970,7 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir 
   for (const entryName of entries) {
     const entryPath = join(currentDir, entryName)
     const relativePath = relativeDir ? `${relativeDir}/${entryName}` : entryName
-    if (STRIPPED_WORKSPACE_ENTRIES.has(entryName.toLowerCase()) || isAgentSettingsName(entryName)) {
+    if (STRIPPED_WORKSPACE_ENTRIES.has(comparableName(entryName)) || isAgentSettingsName(entryName)) {
       await rm(entryPath, { recursive: true, force: true })
       continue
     }
@@ -1962,10 +1978,6 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string, relativeDir 
     if (!info.isDirectory()) {
       if (isAgentProgram(relativePath) || (gitFolder && isGitHeadFile(entryName)))
         await rm(entryPath, { force: true })
-      continue
-    }
-    if (entryName === '.git') {
-      await rm(join(entryPath, 'hooks'), { recursive: true, force: true })
       continue
     }
     await stripUntrustedWorkspaceArtifacts(entryPath, relativePath)
@@ -2017,11 +2029,6 @@ async function removeInstructionImports(workspaceDir: string, folder = ''): Prom
         await writeFile(join(workspaceDir, path), plain)
     }
   }
-}
-
-/** Codex reads files with shell commands, so it cannot run without a shell. */
-export function alwaysHasShell(id: AgentBackend): boolean {
-  return id === 'codex'
 }
 
 /**

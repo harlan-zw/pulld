@@ -28,6 +28,10 @@ export const RELAY_CAPABILITY_ROUND_READY = 'round_ready' as const
 export const DAEMON_SUPERSEDED_CLOSE_CODE = 4009
 export const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024
 export const SNAPSHOT_TTL_MS = 15 * 60 * 1000
+/** A review that waited this long can be out of date. GitHub is asked again when a machine takes it. */
+export const LONG_WAIT_MS = 10_000
+/** How long the machine leaves for that answer before it starts the agent. */
+export const LIVE_CHECK_MS = 3_000
 export const MAX_PROMPT_CHARS = 200_000
 export const MAX_VERIFY_OUTPUT_CHARS = 32_000
 export const MAX_ALLOWED_TOOLS = 32
@@ -169,6 +173,13 @@ export interface JobSpec {
    * leaves it out, so without this nobody sends one. It is not in `metadata`, because a person can set that for an older Action.
    */
   readsPartialReview?: true
+  /**
+   * An earlier review left problems open, so the daemon asks the agent about each of them. The question is not in
+   * `prompt`: a daemon that does not know the answers (`priorChecks`) refuses a review that holds them.
+   */
+  hasEarlierProblems?: true
+  /** People called some remarks intentional on earlier pull requests. The daemon asks about them, for the same reason. */
+  hasMemories?: true
 }
 
 export interface ReviewCommentItem {
@@ -178,7 +189,37 @@ export interface ReviewCommentItem {
   body: string
 }
 
+/** What the reviewer saw when it looked for one earlier problem in the newest commit. */
+export interface PriorCheck {
+  /** The id of the problem, or its first characters. */
+  id: string
+  answer: 'gone' | 'still there' | 'cannot tell'
+  line?: number
+  /** The new finding that says the same in other words, when the reviewer saw both. */
+  sameAs?: string
+}
+
+/** What a person means with a reply to one of our findings. Missing means that nobody knows, and then nothing closes. */
+export type ReplyDecision = typeof REPLY_DECISIONS[number]
+const REPLY_DECISIONS = ['on purpose', 'not a problem', 'not now', 'open again', 'claims fixed', 'question', 'keep'] as const
+
+/** What the agent saw in the newest code when a person said that it is fixed. `quote` is the exact line that proves it. */
+export type ReplyCheck = Pick<PriorCheck, 'answer' | 'line'> & Pick<ReviewFindingProposal, 'path' | 'quote'>
+
+/** The same question about a thread that another reviewer or a person opened. */
+export interface ThreadCheck {
+  id: string
+  answer: PriorCheck['answer'] | 'not a problem'
+  /** The problem in one short sentence. */
+  problem?: string
+  line?: number
+}
+
 export interface ReviewFindingProposal {
+  /** The id of an earlier problem that this finding is. Only our own code sets it. An agent cannot. */
+  id?: string
+  /** An earlier problem that is still open, and that this review did not raise. Only our own code sets it. */
+  carried?: true
   summary: string
   proof: string
   fix?: string
@@ -191,6 +232,8 @@ export interface ReviewFindingProposal {
   side?: 'LEFT' | 'RIGHT'
   scope?: 'change' | 'existing' | 'unknown'
   suggestion?: string
+  /** The reviewer says that a person called this intentional before. Our own code decides if that counts. */
+  memory?: string
 }
 
 export interface StateBodyMarkerUpdate {
@@ -231,6 +274,10 @@ export type SafeOutputProposal
     visionFit?: ReviewVisionFit
     scopeFit?: ReviewScopeFit
     classification?: ReviewClassification
+    /** One answer for each earlier problem that the reviewer was asked about. */
+    priorChecks?: PriorCheck[]
+    /** One answer for each thread of another reviewer. */
+    threadChecks?: ThreadCheck[]
   }
   | {
     type: 'set_labels'
@@ -268,6 +315,10 @@ export type SafeOutputProposal
     prNumber: number
     commentId: number
     body: string
+    decision?: ReplyDecision
+    check?: ReplyCheck
+    /** What we should leave out in this repository from now on. */
+    remember?: string
   }
   | {
     type: 'enable_auto_merge'
@@ -312,6 +363,10 @@ export type JobEventPayload
     daemonId: string
     backend: ConcreteAgentBackend
     model?: string
+    /** Passes on `priorChecks`. Release 0.30.0 reads this one, and puts the question into the prompt itself. */
+    checksEarlier?: true
+    /** Asks the agent about earlier problems when the job has some. Without it, nobody asked. */
+    asksEarlier?: true
   }
   | {
     type: 'agent.log'
@@ -345,6 +400,8 @@ export type JobEventPayload
     retryAt?: string
     message?: string
     usage?: Usage
+    /** The rule files of the base branch that the prompt held. An older daemon does not say it. */
+    ruleFiles?: string[]
   }
 
 export type JobEvent = JobEventPayload & {
@@ -475,6 +532,8 @@ export type DaemonToRelayFrame
     reason: 'draining' | 'at_capacity'
     /** Optional lane that is at capacity so the relay backs off only that lane. */
     lane?: ExecutionLane
+    /** Other jobs in this lane can still run on this daemon. */
+    jobOnly?: true
   }
   | {
     _tag: 'DaemonEvent'
@@ -597,6 +656,52 @@ function isNonEmptyString(value: unknown, maxLen = 1024): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLen
 }
 
+function parseThreadCheck(raw: unknown): ThreadCheck | undefined {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^\d{1,20}$/.test(raw.id))
+    return
+  if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell' && raw.answer !== 'not a problem')
+    return
+  return {
+    id: raw.id,
+    answer: raw.answer,
+    ...(isNonEmptyString(raw.problem, 300) ? { problem: raw.problem.trim() } : {}),
+    ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
+  }
+}
+
+/** An odd answer counts as no answer. It must not cost the review. */
+export function parseThreadChecks(raw: unknown): ThreadCheck[] | undefined {
+  return Array.isArray(raw) ? raw.map(parseThreadCheck).filter(check => check !== undefined).slice(0, 100) : undefined
+}
+
+/** An odd answer counts as no answer, and no answer never says "fixed". It must not cost the review. */
+export function parsePriorChecks(raw: unknown): PriorCheck[] | undefined {
+  return Array.isArray(raw) ? raw.map(parsePriorCheck).filter(check => check !== undefined).slice(0, 100) : undefined
+}
+
+function parsePriorCheck(raw: unknown): PriorCheck | undefined {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !/^[a-f\d]{8,64}$/i.test(raw.id))
+    return
+  if (raw.answer !== 'gone' && raw.answer !== 'still there' && raw.answer !== 'cannot tell')
+    return
+  return {
+    id: raw.id.toLowerCase(),
+    answer: raw.answer,
+    ...(isPositiveInt(raw.line) ? { line: raw.line } : {}),
+    ...(typeof raw.sameAs === 'string' && /^[a-f\d]{8,64}$/i.test(raw.sameAs) ? { sameAs: raw.sameAs.toLowerCase() } : {}),
+  }
+}
+
+/** An answer that we do not know is no answer. It never costs the reply. */
+function parseReplyAnswer(raw: Record<string, unknown>): { decision?: ReplyDecision, check?: ReplyCheck, remember?: string } {
+  const decision = REPLY_DECISIONS.find(known => known === raw.decision)
+  const { answer, path, line, quote } = isPlainObject(raw.check) ? raw.check : {}
+  const check = answer === 'gone' || answer === 'still there' || answer === 'cannot tell'
+    ? { answer, ...(isNonEmptyString(path, 512) ? { path } : {}), ...(isPositiveInt(line) ? { line } : {}), ...(isNonEmptyString(quote, 1_000) ? { quote } : {}) } as const
+    : undefined
+  return { ...(decision ? { decision } : {}), ...(check ? { check } : {}), ...(isNonEmptyString(raw.remember, 1_000) ? { remember: raw.remember.trim() } : {}) }
+}
+
 function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= max
 }
@@ -609,6 +714,8 @@ const OWNER_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}$/i
 const REPO_NAME_PATTERN = /^[\w.-]{1,100}$/
 const SHA_PATTERN = /^[0-9a-f]{7,40}$/i
 const JOB_ID_PATTERN = /^[\w-]{4,128}$/
+/** A name and nothing else, because a public comment shows it. */
+const isRuleFile = (name: unknown): name is string => typeof name === 'string' && /^[\w.-]{1,60}\.md(?: \(first part\))?$/.test(name)
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
 export function clampAllowedOutputsForTrustTier(
@@ -968,8 +1075,6 @@ export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], 
 }
 
 export const MAX_CLASSIFICATION_TEXT_CHARS = 500
-export const MAX_CLASSIFICATION_INVARIANT_CHARS = 280
-export const MAX_CLASSIFICATION_INVARIANTS = 32
 
 export function parseReviewClassification(raw: unknown): Result<ReviewClassification, TaskFailure> {
   if (!isPlainObject(raw))
@@ -988,22 +1093,6 @@ export function parseReviewClassification(raw: unknown): Result<ReviewClassifica
     return err({ _tag: 'Configuration', message: 'post_review classification.architecture.status must be preserved, concern, or violated.' })
   if (!isNonEmptyString(raw.architecture.reason, MAX_CLASSIFICATION_TEXT_CHARS))
     return err({ _tag: 'Configuration', message: `post_review classification.architecture.reason must be a non-empty string up to ${MAX_CLASSIFICATION_TEXT_CHARS} chars.` })
-
-  let invariantsChecked: string[] | undefined
-  if (raw.architecture.invariantsChecked !== undefined && raw.architecture.invariantsChecked !== null) {
-    if (!Array.isArray(raw.architecture.invariantsChecked) || raw.architecture.invariantsChecked.length > MAX_CLASSIFICATION_INVARIANTS)
-      return err({ _tag: 'Configuration', message: `post_review classification.architecture.invariantsChecked must be an array of at most ${MAX_CLASSIFICATION_INVARIANTS} strings.` })
-    const checked: string[] = []
-    for (const item of raw.architecture.invariantsChecked) {
-      if (!isNonEmptyString(item, MAX_CLASSIFICATION_INVARIANT_CHARS))
-        return err({ _tag: 'Configuration', message: `post_review classification.architecture.invariantsChecked entries must be non-empty strings up to ${MAX_CLASSIFICATION_INVARIANT_CHARS} chars.` })
-      const trimmed = item.trim()
-      if (!checked.includes(trimmed))
-        checked.push(trimmed)
-    }
-    if (checked.length > 0)
-      invariantsChecked = checked
-  }
 
   if (!isPlainObject(raw.decisions))
     return err({ _tag: 'Configuration', message: 'post_review classification.decisions must be an object with boolean needsHuman.' })
@@ -1060,7 +1149,6 @@ export function parseReviewClassification(raw: unknown): Result<ReviewClassifica
     },
     architecture: {
       status: raw.architecture.status as ArchitectureStatus,
-      ...(invariantsChecked !== undefined ? { invariantsChecked } : {}),
       reason: raw.architecture.reason.trim(),
     },
     decisions: {
@@ -1210,10 +1298,13 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
             ...(f.side !== undefined ? { side: f.side } : {}),
             ...(f.scope !== undefined ? { scope: f.scope } : {}),
             ...(f.suggestion !== undefined ? { suggestion: f.suggestion } : {}),
+            ...(typeof f.memory === 'string' && /^m[a-f\d]{8}$/.test(f.memory) ? { memory: f.memory } : {}),
           })
         }
       }
 
+      const priorChecks = parsePriorChecks(raw.priorChecks)
+      const threadChecks = parseThreadChecks(raw.threadChecks)
       return ok({
         type: 'post_review',
         prNumber: raw.prNumber,
@@ -1227,6 +1318,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
         ...(classification !== undefined ? { classification } : {}),
+        ...(priorChecks !== undefined ? { priorChecks } : {}),
+        ...(threadChecks !== undefined ? { threadChecks } : {}),
       })
     }
     case 'set_labels': {
@@ -1336,6 +1429,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         prNumber: raw.prNumber,
         commentId: raw.commentId,
         body: raw.body,
+        ...parseReplyAnswer(raw),
       })
     }
     case 'enable_auto_merge': {
@@ -1582,6 +1676,8 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     ...(raw.idempotencyKey !== undefined ? { idempotencyKey: raw.idempotencyKey } : {}),
     ...(raw.metadata !== undefined ? { metadata: raw.metadata as JsonObject } : {}),
     ...(raw.readsPartialReview === true ? { readsPartialReview: true } : {}),
+    ...(raw.hasEarlierProblems === true ? { hasEarlierProblems: true } : {}),
+    ...(raw.hasMemories === true ? { hasMemories: true } : {}),
   })
 }
 
@@ -1605,6 +1701,8 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         daemonId: raw.daemonId,
         backend: raw.backend as ConcreteAgentBackend,
         ...(raw.model !== undefined ? { model: raw.model } : {}),
+        ...(raw.checksEarlier === true ? { checksEarlier: true } : {}),
+        ...(raw.asksEarlier === true ? { asksEarlier: true } : {}),
       })
     }
     case 'agent.log': {
@@ -1672,11 +1770,12 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         type: 'job.completed',
         status: raw.status,
         ...(raw.failureReason !== undefined ? { failureReason: raw.failureReason } : {}),
-        // These two only inform. A bad value must never cost a job its last event.
+        // These two and the rule files only inform. A bad value must never cost a job its last event.
         ...(raw.failureReason !== undefined && raw.limitConfirmed === true ? { limitConfirmed: true } : {}),
         ...(raw.failureReason !== undefined && typeof raw.retryAt === 'string' && ISO_TIME.test(raw.retryAt) ? { retryAt: raw.retryAt } : {}),
         ...(raw.message !== undefined ? { message: raw.message } : {}),
         ...(usage !== undefined ? { usage } : {}),
+        ...(Array.isArray(raw.ruleFiles) ? { ruleFiles: raw.ruleFiles.filter(isRuleFile).slice(0, 20) } : {}),
       })
     }
     default:
@@ -1880,10 +1979,13 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         return err({ _tag: 'Configuration', message: 'Invalid DaemonJobRejected reason.' })
       if (raw.lane !== undefined && (typeof raw.lane !== 'string' || !VALID_EXECUTION_LANES.has(raw.lane as ExecutionLane)))
         return err({ _tag: 'Configuration', message: 'Invalid DaemonJobRejected lane.' })
+      if (raw.jobOnly !== undefined && (raw.jobOnly !== true || raw.reason !== 'at_capacity'))
+        return err({ _tag: 'Configuration', message: 'Only a capacity rejection can defer a single job.' })
       return ok({
         _tag: 'DaemonJobRejected',
         jobId: raw.jobId,
         reason: raw.reason,
+        ...(raw.jobOnly ? { jobOnly: true } : {}),
         ...(raw.lane !== undefined ? { lane: raw.lane as ExecutionLane } : {}),
       })
     }

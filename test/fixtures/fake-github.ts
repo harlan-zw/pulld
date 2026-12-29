@@ -18,14 +18,20 @@ export interface FakeGitHubState {
   /** Replaces the REST answer for the pull request. GraphQL still tells the truth. */
   restPullRequest?: { json: unknown } | { error: string }
   comments: FakeComment[]
+  /** Open pull requests of the signed-in account, newest first. Absent when GitHub CLI is not signed in. */
+  mine?: { number: number, title: string, isCrossRepository: boolean }[]
   /** When set, GitHub refuses each comment write with this text. */
   refuseWrites?: string
+  /** Every question about the pull request's comments fails with this message. */
+  refuseReads?: string
   /** How long GitHub takes to answer a write. */
   writeDelayMs?: number
   /** How many writes to refuse. Absent means all of them. */
   refusals?: number
   /** When true, `gh` has no login for the server. */
   signedOut?: boolean
+  /** Path to a JSONL file streamed by `gh event listen --follow` in tests. */
+  eventStreamFile?: string
   /** GitHub API path to JSON answer. */
   api: Record<string, unknown>
   /** GitHub API path to patch text. */
@@ -86,6 +92,18 @@ function graphql({ query, variables }) {
     },
   } } }
 }
+if (args[0] === 'pr' && args[1] === 'list' && args.includes('@me')) {
+  if (!state.mine) {
+    process.stderr.write('To get started with GitHub CLI, please run: gh auth login\\n')
+    process.exit(4)
+  }
+  process.stdout.write(JSON.stringify(state.mine))
+  process.exit(0)
+}
+if (args[1] === 'graphql' && state.refuseReads) {
+  process.stderr.write('gh: ' + state.refuseReads + '\\n')
+  process.exit(1)
+}
 if (args[1] === 'graphql') {
   process.stdout.write(JSON.stringify({ data: graphql(JSON.parse(readFileSync(0, 'utf8'))) }))
   process.exit(0)
@@ -93,6 +111,28 @@ if (args[1] === 'graphql') {
 if (args[0] === 'auth') {
   process.stdout.write(args[2] === 'get' ? state.credential : '')
   process.exit(0)
+}
+if (args[0] === 'event' && args[1] === 'listen') {
+  if (!state.eventStreamFile) {
+    process.stderr.write('unknown command "event" for "gh"\\n')
+    process.exit(1)
+  }
+  const { existsSync } = require('node:fs')
+  process.stderr.write('Listening for events.\\n')
+  let offset = 0
+  const flush = () => {
+    if (!existsSync(state.eventStreamFile))
+      return
+    const text = readFileSync(state.eventStreamFile, 'utf8')
+    if (text.length > offset) {
+      process.stdout.write(text.slice(offset))
+      offset = text.length
+    }
+  }
+  flush()
+  const timer = setInterval(flush, 25)
+  process.on('SIGTERM', () => { clearInterval(timer); process.exit(0) })
+  return
 }
 const isPullRequest = args.includes('repos/acme/app/pulls/7')
 if (isPullRequest && state.restPullRequest) {
@@ -173,7 +213,7 @@ export async function fakeGitHub(base: Files, change: Files) {
   const headSha = await commit(change, 'feat: change')
   git(author, 'push', '-q', server, 'feature')
 
-  const state: FakeGitHubState = { api: {}, diff: {}, credential: '', comments: [] }
+  const state: FakeGitHubState = { api: { user: { id: 1 } }, diff: {}, credential: '', comments: [] }
   const save = () => writeFile(join(bin, 'state.json'), JSON.stringify(state))
   /** Commits many paths that share one content. They go straight into the index, so no file is written. */
   const commitTree = async (content: string, paths: string[]) => {

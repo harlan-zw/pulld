@@ -12,7 +12,7 @@ import { err, ok } from '../types.ts'
 /** Settings that the file may hold, by AI program. No other name is read, because some names can run code. */
 const NAMES: Record<string, readonly string[]> = {
   codex: ['OPENAI_API_KEY', 'CODEX_API_KEY'],
-  opencode: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENROUTER_API_KEY'],
+  opencode: ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENROUTER_API_KEY', 'PULLD_OPENCODE_MODEL'],
   http: ['PULLD_HTTP_BASE_URL', 'OLLAMA_HOST', 'PULLD_HTTP_API_KEY', 'PULLD_API_KEY', 'PULLD_HTTP_MODEL', 'OLLAMA_MODEL'],
 }
 const KNOWN = new Set(Object.values(NAMES).flat())

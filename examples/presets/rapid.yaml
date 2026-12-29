@@ -1,4 +1,4 @@
-# Rapid preset: fast model tier with opt-in auto-merge on green CI.
+# Rapid preset: the standard model, with opt-in auto-merge on green CI.
 # Best for personal sites, experiments, and internal tools.
 preset: rapid
 autoMerge: true

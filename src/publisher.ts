@@ -27,10 +27,10 @@ import {
   publishProposePatch,
   resolvePatchBranchName,
 } from './publisher/patch.ts'
+import { publishReplyReviewComment } from './publisher/reply.ts'
 import {
   publishEnableAutoMerge,
   publishPostReview,
-  publishReplyReviewComment,
   publishUpdatePr,
 } from './publisher/review.ts'
 import {

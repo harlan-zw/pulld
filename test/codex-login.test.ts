@@ -35,6 +35,7 @@ function fakeCodex(sandbox: CommandSandbox, turn: string): string {
     'cannot start': 'echo "bwrap: No permissions to create a new namespace" >&2; exit 1',
   }[sandbox]
   return `#!/bin/sh
+[ "$1" = exec ] || pwd >> "$HOME/start-folders"
 case "$1" in
   login) if [ -e "$HOME/.codex/auth.json" ]; then echo "Logged in using ChatGPT"; exit 0; else echo "Not logged in" >&2; exit 1; fi ;;
   --version) echo "codex-cli 0.180.0" ;;
@@ -190,6 +191,101 @@ esac
     expect(await run({ driver: undefined, env: { ...env, ...model } })).toMatchObject({ _tag: 'Ok', value: { backend: 'http' } })
   })
 
+  // Both logins cost nothing more, but each sends the code to another company.
+  it.skipIf(!canRunBwrap).each([
+    ['is signed out', undefined, 'exit 0', 'Claude Code is not signed in.', 'claude auth login'],
+    ['is too old', 'fixture', '[ "$1" = --version ] && echo "2.0.1 (Claude Code)" || { echo "error: unknown command" >&2; exit 1; }', 'Your Claude Code is too old to say if you are signed in.', 'claude update'],
+    ['cannot start', 'fixture', 'exit 126', 'Claude Code cannot start. Install it again.', 'curl -fsSL https://claude.ai/install.sh | bash'],
+    // A Git hook, an editor or cron can have a shorter PATH than your terminal.
+    ['is not on your PATH', 'fixture', undefined, 'Claude Code is not on your PATH.', 'curl -fsSL https://claude.ai/install.sh | bash'],
+    ['is in a folder that is not on your PATH', 'fixture', undefined, 'Claude Code is not on your PATH.', 'export PATH="$HOME/.local/bin:$PATH"', '.local/bin'],
+  ])('stops when you use Claude Code but it %s, and starts only when you name Codex', async (...[_name, login, program, cause, fix, folder]: [string, string | undefined, string | undefined, string, string, string?]) => {
+    const { home, cwd, env, run } = await signedIn()
+    if (folder)
+      await mkdir(join(home, folder), { recursive: true })
+    if (program || folder)
+      await writeFile(join(home, folder ?? 'bin', 'claude'), `#!/bin/sh\n${program}\n`, { mode: 0o755 })
+    if (login) {
+      await mkdir(join(home, '.claude'))
+      await writeFile(join(home, '.claude/.credentials.json'), login, { mode: 0o600 })
+    }
+    const profilePath = join(home, '.config/pulld/profile.yaml')
+    const setting = 'driverOrder: [codex, claude, agy, opencode, http]'
+    const always = `To always use Codex first, set this in ${profilePath}:\n  ${setting}`
+    const explain = (...more: string[]) => [
+      `Can't review yet. ${cause}`,
+      `Run this, then try again:\n  ${fix}`,
+      'To use your ChatGPT login instead, run:\n  npx pulldemon review --base main --driver codex\nYour code then goes to OpenAI, on your own plan.',
+      ...more,
+      'No code was sent. No files changed.',
+    ].join('\n\n')
+    const message = explain(always)
+    expect(await run({ driver: undefined })).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message } })
+    // The person named Claude for this review, so the order is not what stops it.
+    expect(await run({ driver: 'claude' })).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration', message: explain() } })
+    // A script cannot choose either, so it stops with the same words.
+    const printed: string[] = []
+    const print = (text: string) => printed.push(text)
+    expect(await runCli(['review', '--base', 'main', '--json'], { cwd, env, stdout: print, stderr: print })).toBe(1)
+    expect(printed.map(text => JSON.parse(text))).toEqual([{ _tag: 'Err', error: { _tag: 'Configuration', message } }])
+    expect(existsSync(join(home, 'exec-args'))).toBe(false)
+    const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', detail: cause, remedy: expect.stringContaining(`\n  ${fix}\n\nTo use your ChatGPT login instead, run:\n  npx pulldemon review --driver codex\n`) })
+    expect(doctor.drivers.find(driver => driver.kind === 'claude')).toMatchObject({ ready: false, detail: cause })
+    // Both ways in the message work.
+    expect(await run()).toMatchObject({ _tag: 'Ok', value: { backend: 'codex' } })
+    await mkdir(dirname(profilePath), { recursive: true })
+    await writeFile(profilePath, `${setting}\n`)
+    expect(await run({ driver: undefined })).toMatchObject({ _tag: 'Ok', value: { backend: 'codex' } })
+    // An older version of our own setup wrote this order by itself, so it is not a choice.
+    await writeFile(profilePath, 'driverOrder: [claude, codex]\n')
+    expect(await run({ driver: undefined })).toMatchObject({ _tag: 'Err', error: { message: explain(always.replace(', agy, opencode, http', '')) } })
+  })
+
+  it('shows the other ways when Claude Code is gone but its login file is still there', async () => {
+    const { home, env, run } = await signedIn({ login: false })
+    await mkdir(join(home, '.claude'))
+    await writeFile(join(home, '.claude/.credentials.json'), 'fixture', { mode: 0o600 })
+    const review = await run({ driver: undefined })
+    const steps = [
+      'Can\'t review yet. Claude Code is not on your PATH.\n\nRun this, then try again:\n  curl -fsSL https://claude.ai/install.sh | bash\n\nOr use one of these:\n',
+      // Codex is installed here, but it is signed out.
+      '\n  Your ChatGPT plan\n    Run:\n    codex login\n    npx pulldemon review --base main --driver codex\n',
+      '\n    npx pulldemon review --base main --driver http\n',
+    ]
+    for (const step of steps)
+      expect(review).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining(step) } })
+    const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'fail', remedy: expect.stringContaining('Or use one of these:') })
+    // Without Codex, the way to it starts with the install.
+    await rm(join(home, 'bin/codex'))
+    expect(await run({ driver: undefined, env: { ...env, PATH: '/usr/bin:/bin' } })).toMatchObject({ error: { message: expect.stringMatching(/Install Codex from .* Then run:\n {4}codex login\n {4}npx pulldemon review --base main --driver codex\n/) } })
+  })
+
+  it.skipIf(!canRunBwrap)('asks Codex its questions from a private folder, never from the project', async () => {
+    const { home, run } = await signedIn()
+    expect(await run()).toMatchObject({ _tag: 'Ok' })
+    const folders = (await readFile(join(home, 'start-folders'), 'utf8')).trim().split('\n')
+    expect([...new Set(folders)]).toEqual([join(home, '.cache/pulldemon/start')])
+  })
+
+  it.skipIf(!canRunBwrap)('says that your code goes to OpenAI before it starts, when you have no Claude Code', async () => {
+    const { home, cwd, env } = await signedIn()
+    const notice = 'Pulldemon did not find Claude Code, so Codex does the review. Your code then goes to OpenAI, on your own plan.'
+    const readStderr = async (...args: string[]) => {
+      await rm(join(home, 'exec-args'), { force: true })
+      const lines: string[] = []
+      const stderr = (line: string) => lines.push(existsSync(join(home, 'exec-args')) ? `after the start: ${line}` : line)
+      expect(await runCli(['review', '--base', 'main', ...args], { cwd, env, stdout: () => {}, stderr })).toBe(0)
+      return lines
+    }
+    expect(await readStderr()).toEqual([`${notice}\n`, expect.stringMatching(/^Reviewing 1 changed file with Codex\./)])
+    expect(await readStderr('--json')).toEqual([`${notice}\n`])
+    expect(await readStderr('--driver', 'codex')).toEqual([expect.stringMatching(/^Reviewing/)])
+    const doctor = await runDoctor({ env, platform: 'linux', checkSandbox: () => ({ status: 'pass', detail: 'Ready.' }) })
+    expect(doctor.checks.find(check => check.id === 'drivers')).toMatchObject({ status: 'pass', detail: `Local review will use codex. ${notice}` })
+  })
+
   it('names the sign-in command when nobody is signed in', async () => {
     const { cwd, env, run } = await signedIn({ login: false })
     expect(await run()).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/^Can't review yet\. Codex is not signed in\.\n\nRun this, then try again:\n {2}codex login\n/) } })
@@ -290,6 +386,12 @@ esac
     expect((await readFile(join(home, 'exec-args'), 'utf8')).split('\n')).toContain('--strict-config')
   })
 
+  const offline = { _tag: 'Err', error: { _tag: 'Transient', message: 'Codex could not reach OpenAI. Check your network or proxy, then try again.' } }
+  function runDriver(cwd: string, env: Record<string, string>, timeoutSec: number, networkPatienceMs = 60_000) {
+    const job: JobSpec = { id: 'job', repo: { owner: 'acme', name: 'app', headSha: 'a', prNumber: 1 }, trigger: 'pr_review', trustTier: 'untrusted', prompt: '', backend: 'codex', allowedOutputs: ['post_review'], limits: { timeoutSec } }
+    return createCodexDriver({ env, planLogin: true, networkPatienceMs }).run({ job, trustTier: 'untrusted', round: 1, systemPrompt: '', userPrompt: '', sandbox: { workspaceDir: cwd, agentConfigDir: cwd, mcps: {} }, signal: new AbortController().signal, onEvent: () => {} })
+  }
+
   const reconnecting = JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5 (unexpected status 403 Forbidden, url: wss://chatgpt.com/backend-api/codex/responses)' })
   it.skipIf(!canRunBwrap)('keeps a review that finished after Codex connected again', async () => {
     const { run } = await signedIn({ codex: fakeCodex('safe', `echo '${reconnecting}'\n${answer}\necho '{"type":"turn.completed"}'`) })
@@ -301,9 +403,31 @@ esac
     ['never ends', 'sleep 30'],
   ])('names the network when Codex cannot connect and %s', async (_name, end) => {
     const { cwd, env } = await signedIn({ codex: fakeCodex('safe', `echo '${reconnecting}'\n${end}`) })
-    const job: JobSpec = { id: 'job', repo: { owner: 'acme', name: 'app', headSha: 'a', prNumber: 1 }, trigger: 'pr_review', trustTier: 'untrusted', prompt: '', backend: 'codex', allowedOutputs: ['post_review'], limits: { timeoutSec: 1 } }
-    const result = await createCodexDriver({ env, planLogin: true }).run({ job, trustTier: 'untrusted', round: 1, systemPrompt: '', userPrompt: '', sandbox: { workspaceDir: cwd, agentConfigDir: cwd, mcps: {} }, signal: new AbortController().signal, onEvent: () => {} })
-    expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Transient', message: 'Codex could not reach OpenAI. Check your network or proxy, then try again.' } })
+    expect(await runDriver(cwd, env, 1)).toEqual(offline)
+  })
+
+  // Without a network, Codex says nothing for a minute and goes on for five. A dead proxy is the same for a person.
+  it.skipIf(!canRunBwrap)('stops when there is no network', async () => {
+    const { cwd, env } = await signedIn({ codex: fakeCodex('safe', 'sleep 60') })
+    expect(await runDriver(cwd, { ...env, HTTPS_PROXY: 'http://127.0.0.1:9' }, 120, 1_500)).toEqual(offline)
+  })
+
+  it.skipIf(!canRunBwrap).each([
+    ['the network answers', 0, `sleep 3\n${answer}`],
+    ['the network comes back', 1_000, `sleep 3\n${answer}`],
+    ['Codex answers first', undefined, `${answer}\nsleep 3`],
+  ])('waits for a slow Codex when %s', async (_name, openAfter, turn) => {
+    const proxy = createServer()
+    proxy.listen(0, '127.0.0.1')
+    await new Promise(resolve => proxy.once('listening', resolve))
+    const { port } = proxy.address() as { port: number }
+    if (openAfter !== 0)
+      await new Promise(resolve => proxy.close(resolve))
+    if (openAfter)
+      setTimeout(() => proxy.listen(port, '127.0.0.1'), openAfter)
+    cleanups.push(() => new Promise(resolve => proxy.close(resolve)))
+    const { cwd, env } = await signedIn({ codex: fakeCodex('safe', turn) })
+    expect(await runDriver(cwd, { ...env, HTTPS_PROXY: `http://127.0.0.1:${port}` }, 120, 2_000)).toMatchObject({ _tag: 'Ok' })
   })
 
   it.skipIf(!canRunBwrap)('refuses a project that holds a saved Codex login', async () => {

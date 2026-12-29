@@ -1,6 +1,6 @@
 import type { SafeOutputProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
-import { redactSecrets, scrubProposal, truncateOutput } from '../src/scrubber.ts'
+import { proxyLogins, redactSecrets, scrubProposal, truncateOutput } from '../src/scrubber.ts'
 
 describe('redactSecrets', () => {
   it('redacts GitHub personal, OAuth, installation, and fine-grained tokens', () => {
@@ -409,6 +409,25 @@ describe('scrubProposal', () => {
       summary: 'Token ghp_*** failed on [REDACTED_PRIVATE] ',
       details: 'Bearer *** and sk-ant-***',
     })
+  })
+})
+
+describe('proxyLogins', () => {
+  const hide = (proxy: string, text: string): string => redactSecrets(text, { privateDetails: proxyLogins({ https_proxy: proxy }) })
+
+  it.each([
+    ['http://ana:password@proxy.local', 'http://ana:password@proxy.local', 'http://[REDACTED_PRIVATE]@proxy.local'],
+    ['http://ana:p%40ss@proxy.local', 'ana:p@ss and ana:p%40ss', '[REDACTED_PRIVATE] and [REDACTED_PRIVATE]'],
+    ['http://f3a9c1d27b6e@proxy.local', 'The token is f3a9c1d27b6e.', 'The token is [REDACTED_PRIVATE].'],
+    ['http://f3a9c1d27b6e:@proxy.local', 'The token is f3a9c1d27b6e.', 'The token is [REDACTED_PRIVATE].'],
+    ['ana@proxy.local:3128', 'http://ana@proxy.local:3128', 'http://[REDACTED_PRIVATE]'],
+  ])('hides the login of %s', (proxy, text, expected) => {
+    expect(hide(proxy, text)).toBe(expected)
+  })
+
+  it.each(['http://proxy.local:3128', 'http://ana@proxy.local', 'http://ana:password@proxy.local', 'not a url', ''])('leaves ordinary text alone with %j', (proxy) => {
+    const text = 'const ana = await login("password") // postgres://postgres:postgres@localhost/app'
+    expect(hide(proxy, text)).toBe(text)
   })
 })
 

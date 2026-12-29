@@ -12,29 +12,77 @@ A successful job can skip review. Use the outputs from the [composite action](..
 | `reviewed-sha` | Commit targeted by this review. A reused review reports its original commit. |
 | `review-verdict` | Only completed reviews report `ready`, `review`, `delicate`, `blocked` or `dismiss`. |
 | `blocking-count` | Active blocking findings after dismissals. Empty unless completed. Explicit change requests can block with zero findings. |
-| `review-reason` | For example, `same_head`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed` or `partial_review`. |
+| `review-reason` | For example, `same_head`, `same_change`, `ignored_changes`, `daemon_busy`, `head_changed`, `closed`, `author_asked`, `only_docs` or `partial_review`. |
 | `review-retryable` | `true` for busy or offline daemons, agent provider limits, deferred jobs and unverified PR state. |
 
 When a daemon pauses a lane, the relay can assign work to another matching daemon.
-If all matching daemons pause that lane, jobs wait until a lane resumes or the wait expires.
+If all matching daemons paused that lane, a job normally waits 30 seconds.
+A trusted scheduled job stops waiting when the relay confirms a manual pause and the job is still queued.
+An explicit `INPUT_QUEUE_WAIT_SEC` sets the wait in both cases.
+Then the comment says that a person paused the reviews, or that the plan reached its limit.
 If no daemon can run a required security pass, the check fails and reports `incomplete`.
 Check `review-retryable` before requesting a new review on the latest commit.
 
 A **partial review** did not cover the whole change. It happens when the diff is too large, lacks a changed file or cannot be read, or when the security pass cannot finish.
-It also happens when part of the reviewer's answer cannot be read. The comment then lists each part, and you can run the review again.
+It also happens when part of the reviewer's answer cannot be read, when the answer has text and no list of problems, or when the run stops after the answer.
+The comment then lists each part, and you can run the review again.
 The comment shows the findings and names each file that did not fit in the diff.
 Pulldemon sends hand-written files first, then translations, then generated files such as lockfiles.
 A partial review never reads as Ready and never adds `pulld:ready`. Its check fails, unless a [plan limit](#when-the-plan-limit-is-reached) is the only cause.
 To get a complete review of a large change, split the pull request.
+If GitHub does not take the comment, the check `pulld / review`, the job summary and the job log show the review.
 If an earlier review blocked the pull request, a partial review keeps `pulld:blocked` and says that it does not clear the earlier result.
 
 Pulldemon leaves one built file, `dist/action.mjs`, out of the diff. The comment then says `Not read: dist/action.mjs (built file)`.
 Such a review is never Ready and never merges by itself, because a built file runs code.
 Check in CI that the committed file matches a fresh build.
 
-After a new push, Pulldemon keeps the earlier result only if every changed file is data that `ignorePaths` covers, such as images or JSON.
-The check names those files. A lockfile, a script or a file under `dist/` always starts a new review.
+A **generated file that does not fit** gets the same treatment, and the review is not partial because of it. No new run could read that file, so the comment asks a person to check it.
+Pulldemon knows lockfiles, `openapi*.json`, the snapshots of Drizzle migrations and data files in a `generated/` folder by their names.
+A name alone never counts for a program. To mark one, or any other file, add it to `.gitattributes` on the base branch. GitHub then folds it away too:
+
+```gitattributes
+src/api/client.ts linguist-generated
+```
+
+A mark that the pull request itself adds does not count.
+
+Files that **came with a merge of the default branch** are named and not read. This happens when a pull request targets another branch, and that branch is behind `main`.
+The comment then says `Already on main, so not read here`. The risk rules still count these files.
+Pulldemon asks GitHub for the newest commit of the default branch, and it leaves a file out only when the change is the one that `main` made. A backport of the same lines is read.
+When nothing else is left to read, as in a release from `main`, the review reads all of it.
+
+### After a new push
+
+The next review reads **only what is new** in the pull request. It compares each file with the last review, so a merge of the base branch does not count as new.
+The comment then says `Reviewed the new lines from abc1234 to def5678. The rest was reviewed at abc1234.`
+The reviewer also gets the whole patch, each open problem, the last result, and the names of the files that the base branch brought.
+Such a review never makes a result cleaner by silence. An open problem stays open, and the risk can only rise.
+
+Pulldemon reads the **whole change** again when:
+
+- a person asks, with a comment, the `pulld:review` label, the button on the check or a second start of the run;
+- the last review did not cover the whole change, or an older release wrote it;
+- the change was over 120,000 characters, and it is smaller now;
+- the target branch, `.pulld.yaml`, `REVIEW.md`, a file for agents such as `AGENTS.md`, or the workflow inputs for the agent changed;
+- somebody rebased or force-pushed;
+- more than 60% of the change is new, or four small reviews came before;
+- the last review doubted the change itself, or asked for changes and named no problem.
+
+Pulldemon starts **no review** when the change is the same, for example after a merge of the base branch. The check is then grey, and red while a problem is open.
+A change that can merge by itself still gets a small review. Set `reuseApprovalOnSameIntent: false` to always get one.
+
+The same happens when every new file is data that `ignorePaths` covers, such as images or JSON. The check names those files.
+A lockfile, a script or a file under `dist/` always gets a review.
 So does JSON in the root folder, in a hidden folder such as `.vscode`, or with a known config name such as `renovate.json`.
+
+The separate security check follows the new files. It also runs when the last one did not run.
+
+With the `security` reviewer, a second pass looks only for security problems. It costs about a third of a review, so it needs a reason:
+
+- The change comes from a fork, or from somebody whom GitHub does not name as one of you.
+- It touches a sensitive or protected path, or a file with a name such as `auth`, `session` or `webhook`. `COPY.md` alone is no reason.
+- It can merge by itself.
 
 When a security pass runs, the check and action summary show whether it introduced a review blocker.
 The action reports `followUpUsage.security.blockingOutcome` as `introduced`, `unchanged` or `incomplete`.
@@ -54,6 +102,53 @@ if: >-
 For a composite action step with `id: review`, use `steps.review.outputs` instead.
 Check the status first. GitHub can treat an empty value as zero in numeric comparisons.
 These outputs leave the repository's approval and merge rules unchanged.
+The review job fails when it finds a blocking problem. To run a downstream job then too, start its condition with `!cancelled() &&`.
+
+### After a complete review
+
+| What the review says | Check `pulld / review` | Job |
+| --- | --- | --- |
+| No blocking problem | green | passes |
+| A blocking problem | red | **fails** |
+| The reviewer does not want the change, and names no problem | red | **fails** |
+| No new blocking problem, and an older daemon did not check an earlier one | grey | passes |
+
+A red check stops a merge only when the branch rules of your repository require it:
+
+- **With a GitHub App**, require the check `pulld / review`, and not the job. A person can close a problem without a push. Then the check changes, and the job does not.
+- **Without a GitHub App**, require the job. After you close the last problem, use **Re-run failed jobs** in GitHub. The job stays red until that new review.
+
+You do not have to push to get past a blocking problem. [Reply to the finding](workflows.md#reply-to-a-finding), or tick **Dismiss** where it has a box.
+
+- When the last blocking problem is closed, the check turns grey. GitHub counts grey as passed. The label `pulld:blocked` stays until the next review.
+- When you reply that a closed problem must be fixed after all, the check is red again.
+- When you reply that a problem is fixed, the check stays red until a review of the new commit.
+- When you open the thread again in GitHub or delete our reply, only the next review makes the check red.
+- When the reviewer names no problem, or rejects the change as a whole, no closed problem is enough. Push a change, or start a new review.
+- When a change needs the separate security check, a blocking problem keeps that check from running. After you close the problem, start a new review.
+- A review-only workflow does not listen to comments, so nobody can close a problem there. Push a fix.
+
+### When nobody reviews the change
+
+A run has one ending. The comment, the check, the label, auto-merge, the job and the outputs all follow it.
+
+| What happened | Check `pulld / review` | Job with a GitHub App | Job without one |
+| --- | --- | --- | --- |
+| No daemon is free or online, or somebody cancelled the run | grey | passes | **fails** |
+| A confirmed [plan limit](#when-the-plan-limit-is-reached), a pause or a daily budget that is used up | grey | passes | passes, with a warning |
+| The author asked for no review, or only documentation changed | grey | passes | passes |
+| The pull request is closed, or it has a newer commit | grey | passes | passes |
+| The review failed or could not start | red or grey | **fails** | **fails** |
+
+GitHub Actions has no grey result for a job. Without a GitHub App there is no check of ours, so only a failed job can say that a review is still due.
+A limit, a pause and a budget are choices of the owner, so they fail nothing. The comment says that nobody reviewed the commit.
+To start the review again, use **Re-run failed jobs** in GitHub.
+
+While an earlier review holds a problem that nobody fixed or closed, every ending in this table is red and keeps the label `pulld:blocked`.
+Only a complete review or a person can clear it. When a person closes the last problem, the check follows as after a complete review.
+
+Pulldemon also turns off the auto-merge that it turned on itself, unless the newest commit has a complete review that is ready and names no smaller problem.
+It leaves auto-merge alone when a person turned it on.
 
 ### When the plan limit is reached
 
@@ -68,6 +163,14 @@ The check stays red, and the comment says why, when:
 - Pulldemon cannot read the policy or the earlier review.
 - The provider did not confirm the limit. A crash whose log mentions a limit is not a limit, and a limit for one minute is not a used-up plan. A daemon from before this release cannot confirm one.
 - Auto-merge may still be on without a person behind it. Pulldemon turns off the auto-merge that it turned on itself.
+
+When every provider on a machine is at its limit, the daemon pauses its lanes and starts them again by itself:
+
+- With a known reset time, a few minutes after it.
+- Without one, after an hour. If the limit is still there, it waits 2, 4 and then 6 hours between tries.
+
+`pulld status` shows the time, for example `Paused until 14:03. Plan limit.` To start earlier, run `pulld resume all`.
+A lane that you paused yourself stays paused until you resume it, also when a limit comes and goes.
 
 To block merges until a review finishes, add this job and require it in your branch rules.
 
@@ -105,7 +208,7 @@ The action omits linked descriptions and comments. These references never grant 
 
 When both commits match, the action can reuse the verified file list and full patch for the security review.
 It checks the live commits again and builds each snapshot separately.
-Incremental reviews read `.pulld-incremental.patch` in the snapshot. The full patch stays available in `.pulld-diff.patch`.
+A review of only the new lines reads `.pulld-incremental.patch` in the snapshot. The full patch stays available in `.pulld-diff.patch`.
 Reviews without a snapshot use the full comparison and keep the existing size limits.
 
 ## Check live health
@@ -204,6 +307,9 @@ The JSON field `reviewBudget.providers` shows reported token counts across the e
 Check `missingUsage` before comparing providers. It includes pending starts and starts without a usage report.
 Cached input counts are part of input where providers report them.
 
+A review with Claude keeps its prompt cache for five minutes, because a longer time costs more and a review ends sooner.
+To choose another time, set `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` where Pulldemon starts.
+
 Use `reviewBudget.pullRequests` to see how many distinct PRs the budget covers.
 The preview counts PRs by repository and number. Unlinked runs consume starts but do not count as PRs.
 
@@ -233,7 +339,7 @@ Provider and revision totals describe the same starts. Do not add the two sets o
 
 Pulldemon separates fast pull request reviews from patch and monitor runs using two execution lanes in `~/.config/pulld/profile.yaml`:
 
-- **`lanes.review`**: Fast pull request reviews. The agent only reads. It gets no shell and no MCP server, and the daemon [does not use Codex here](sandbox.md#what-each-job-may-do).
+- **`lanes.review`**: Fast pull request reviews. The agent only reads. It gets no shell and no user MCP server. Codex runs [without a shell](sandbox.md#what-each-job-may-do) when its startup self-probe passes.
 - **`lanes.patch`**: Verified fixes, repairs, and monitor pull requests with concurrency limits, daily job caps, degraded-priority gates, and optional opt-in craft skills.
 
 ```yaml
@@ -256,6 +362,9 @@ lanes:
     skills: []
 ```
 
+A review reads the top-level `skills` only when it can also write the title or description of the pull request.
+To give every review a skill, list it in `lanes.review.skills`.
+
 Default lane budgets by `pulld init --mode`:
 
 | Mode | `lanes.review` | `lanes.patch` |
@@ -271,6 +380,19 @@ pulld status
 pulld pause patch      # accepts review, patch, or all
 pulld resume patch     # resumes paused lane
 ```
+
+## Read your reviews on one page
+
+`npx pulldemon ui` opens a page on your machine. It lists the pull requests that Pulldemon reviewed in the last 30 days, with a report for each one and a few numbers.
+It reads GitHub with the login of your GitHub CLI, keeps nothing on disk, and works when the background service is stopped.
+
+```bash
+npx pulldemon ui                          # the GitHub repository of this folder
+npx pulldemon ui --repo owner/name        # another repository
+npx pulldemon ui --bot-name "my-app[bot]" # reviews by an App that somebody else owns
+```
+
+The page counts a review by GitHub Actions, by a person who can push, or by an App of the repository owner. Anybody else can copy the hidden lines of a review, so their comments do not count.
 
 ## Manage the daemon service
 
@@ -291,10 +413,42 @@ If that check passes, Pulldemon keeps the same job queued for up to five more mi
 Pulldemon checks the head commit, base commit and target branch again at claim and before publication.
 If a check fails, Pulldemon skips the review.
 
+A review that waits more than ten seconds also gets a check when a daemon claims it.
+If the pull request closed or has a newer commit, Pulldemon cancels the review.
+The daemon gives this check three seconds before it starts the agent. If GitHub needs longer, the agent can start first.
+
 The extra wait stays within the job timeout. An explicit `INPUT_QUEUE_WAIT_SEC` sets a single hard limit.
-If the review still shows **Waiting** after the timeout, rerun the workflow when a daemon has capacity.
+If no daemon claims a required review before the timeout, the workflow job and the App check fail.
+When a daemon has capacity, rerun the workflow on the current commit.
+
+## Run private reviews on a self-hosted runner
+
+Set the repository Actions variable `PULLD_REVIEW_RUNNER` to a dedicated Linux runner label.
+Use an isolated, disposable runner with Git, Bash and standard Ubuntu tools. Keep deployment credentials off it.
+The [shared workflow](../../.github/workflows/pulld.yml) uses that label only in a private repository for:
+
+- pull requests and review comments from the same repository by an owner, member or collaborator
+- issue comments and issues by an owner, member or collaborator
+- rerequested Pulld checks
+- stacked PR retargeting after a same-repository pull request merges
+
+Public repositories, fork pull requests and other events keep the GitHub runner. To restore the default for all runs, remove the variable.
+Pulldemon does not install packages or change kernel settings on self-hosted runners.
+Patch verification still requires Bubblewrap.
+
+### Run private monitors and automations on a self-hosted runner
+
+Set the repository Actions variable `PULLD_MONITOR_RUNNER` to a dedicated Linux runner label with enough memory for dependency installs and verification (separate from `PULLD_REVIEW_RUNNER`).
+The [monitors](../../.github/workflows/monitors.yml) and [automations](../../.github/workflows/automations.yml) workflows use that label only in a private repository for `schedule` and `workflow_dispatch` triggers.
+Public repositories and other triggers keep `ubuntu-24.04`.
+When Bubblewrap is unavailable inside an isolated self-hosted runner container, those workflows skip host package installs and run dependency installation, collection and verification with a sanitized environment directly in the container.
 
 ## Handle provider limits and auth failures
+
+One job at a time can use a shared Codex login on a daemon.
+Automatic selection tries the next eligible provider while the login is busy.
+If a review requires Codex, it stays queued until a slot opens or the queue timeout expires.
+API keys keep their configured concurrency.
 
 Set `driverOrder` in `~/.config/pulld/profile.yaml` so Pulldemon fails over automatically when a provider hits usage or rate limits:
 
@@ -308,6 +462,9 @@ driverOrder:
 
 When a provider returns a capacity or rate-limit error on turn 1, the daemon places it on a 15-minute cooldown and retries the job on the next ready provider.
 
+This is only for the background service, which moves to the next provider by itself. `pulldemon review` stops and asks when your Claude Code is not ready.
+To use Codex in a local review, add `--driver codex` for one review, or put `codex` first in `driverOrder` for all of them. The background service follows the same order.
+
 If a local CLI login expires, re-authenticate on the daemon host as the daemon user:
 
 ```bash
@@ -315,6 +472,8 @@ claude auth login
 codex login
 pulld auth
 ```
+
+If you run the daemon with the unit or the container of the [sandbox guide](sandbox.md#sign-in-again), it has its own login. Then use the commands there.
 
 Restart `pulld-bridge.service` after updating `~/.config/pulld/profile.yaml` or upgrading the installed `pulldemon` package.
 

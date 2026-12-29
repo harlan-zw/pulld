@@ -2,6 +2,8 @@ export type InteractiveAction
   = | { kind: 'fix', fingerprint: string }
     | { kind: 'file-issue', fingerprint: string }
     | { kind: 'dismiss', fingerprint: string }
+    /** Dismisses a small remark, and folds remarks like it away on the next pull requests. */
+    | { kind: 'remember', fingerprint: string }
     | { kind: 'implement-plan' }
     | { kind: 'release', bump: 'patch' | 'minor' }
 
@@ -13,7 +15,7 @@ export interface ParsedActionCheckbox {
 
 const CHECKBOX_LINE_PATTERN = /^\s*[-*]\s+\[([ x])\]\s+/i
 const ACTION_MARKER_PATTERN = /<!--\s*pulld:action:([^\s<>]+)\s*-->/
-const FINGERPRINT_ACTION_PATTERN = /^(fix|file-issue|dismiss):([\w.-]{1,128})$/
+const FINGERPRINT_ACTION_PATTERN = /^(fix|file-issue|dismiss|remember):([\w.-]{1,128})$/
 const MARKER_FRAGMENT_PATTERN = /<!--|-->|🤖/g
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_PATTERN = /[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g
@@ -45,6 +47,7 @@ function encodeInteractiveAction(action: InteractiveAction): string {
     case 'fix':
     case 'file-issue':
     case 'dismiss':
+    case 'remember':
       return `${action.kind}:${sanitizeFingerprintToken(action.fingerprint)}`
   }
 }
@@ -63,7 +66,7 @@ function decodeInteractiveAction(encoded: string): InteractiveAction | null {
   if (!match?.[1] || !match[2])
     return null
 
-  const kind = match[1] as 'fix' | 'file-issue' | 'dismiss'
+  const kind = match[1] as 'fix' | 'file-issue' | 'dismiss' | 'remember'
   return { kind, fingerprint: match[2] }
 }
 

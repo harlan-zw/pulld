@@ -1,4 +1,5 @@
 import type { Result, TaskFailure } from '../types.ts'
+import type { PullRequestEvent, WatchEventStream, WatchEventTarget } from './events.ts'
 import type { OpenPullRequest, PollSnapshot } from './github.ts'
 import type { FinishedReview, Progress, WatchedPullRequest, WatchedRepository, WatchState } from './state.ts'
 import { err } from '../types.ts'
@@ -48,6 +49,8 @@ export interface RunWatchOptions {
   until?: number
   signal: AbortSignal
   onEvent?: (event: WatchEvent) => void
+  /** Optional `gh event listen` stream that wakes the loop immediately when a watched pull request changes. */
+  createEventStream?: (onEvent: (event: PullRequestEvent) => void) => WatchEventStream
 }
 
 const MINUTE_MS = 60_000
@@ -68,13 +71,15 @@ const toFailure = (error: unknown): Result<never, TaskFailure> => err({ _tag: 'P
  * Watches the listed repositories and reviews the person's own pull requests, one at a time.
  * Every change goes through `move`, so the state file and the log always agree.
  */
-export async function runWatch({ state, save, poll, steps, until, signal, onEvent }: RunWatchOptions): Promise<WatchEnd> {
+export async function runWatch({ state, save, poll, steps, until, signal, onEvent, createEventStream }: RunWatchOptions): Promise<WatchEnd> {
   const open = new Set<string>()
+  const dirtyRepositories = new Set<string>()
   let running: { key: string, controller: AbortController, done: Promise<void> } | undefined
   /** Set when GitHub asks for fewer requests. It covers every repository. */
   let slowDown: { reason: string, retryAt: number } | undefined
   let limitShownOn: string | undefined
   let firstCheck = true
+  let nextFullPollAt = 0
   let broken: { error: unknown } | undefined
   let wake = (): void => {}
 
@@ -98,8 +103,9 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
   }
 
   const applySnapshot = (repository: WatchedRepository, found: OpenPullRequest[], now: number): void => {
-    const yours = found.filter(item => item.owner._tag !== 'SomeoneElse')
-    repository.others = found.length - yours.length
+    const yours = found.filter(item => item.owner._tag === 'Yours' || item.owner._tag === 'Excluded')
+    const unknown = new Set(found.filter(item => item.owner._tag === 'Unknown').map(item => keyOf({ repository: repository.name, number: item.number })))
+    repository.others = found.filter(item => item.owner._tag === 'SomeoneElse').length
     const seen = new Set(yours.map(item => keyOf({ repository: repository.name, number: item.number })))
 
     for (const item of yours) {
@@ -128,7 +134,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
 
     repository.known = true
 
-    for (const entry of state.pullRequests.filter(item => item.repository === repository.name && !seen.has(keyOf(item)))) {
+    for (const entry of state.pullRequests.filter(item => item.repository === repository.name && !seen.has(keyOf(item)) && !unknown.has(keyOf(item)))) {
       open.delete(keyOf(entry))
       if (entry.progress._tag === 'Reviewed' || entry.progress._tag === 'NotReviewed')
         continue
@@ -139,7 +145,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
         ? { _tag: 'Reviewed', result: entry.progress.review.result, at: now, unposted: entry.progress.review }
         : { _tag: 'NotReviewed', cause: 'closed', at: now, reason: 'It closed before the review finished.' })
     }
-    pruneClosed(state, entry => entry.repository !== repository.name || open.has(keyOf(entry)))
+    pruneClosed(state, entry => entry.repository !== repository.name || open.has(keyOf(entry)) || unknown.has(keyOf(entry)))
   }
 
   const setProblem = (repository: WatchedRepository, problem: WatchedRepository['problem']): void => {
@@ -239,14 +245,14 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     move(entry, { _tag: 'Unposted', review, reason: posted.error.message, retryAt, tries: tries + 1 })
   }
 
-  const startNext = (now: number): void => {
+  const startNext = (now: number, checkedRepositories?: ReadonlySet<string>): void => {
     if (running)
       return
     if (state.pause && state.pause.until <= now)
       delete state.pause
     if (state.today.date !== localDate(now))
       state.today = { date: localDate(now), started: 0 }
-    const readable = new Set(state.repositories.filter(item => item.problem === undefined).map(item => item.name))
+    const readable = new Set(state.repositories.filter(item => item.problem === undefined && (!checkedRepositories || checkedRepositories.has(item.name))).map(item => item.name))
     const due = state.pullRequests
       .filter(entry => open.has(keyOf(entry)) && readable.has(entry.repository) && (dueAt(entry) ?? Infinity) <= now)
       .sort(compareTurns)
@@ -289,9 +295,29 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     wake = () => {}
   }
 
+  const eventStream = createEventStream?.((event) => {
+    if (signal.aborted)
+      return
+    if (state.repositories.some(repository => repository.name === event.repository)) {
+      dirtyRepositories.add(event.repository)
+      wake()
+    }
+  })
+
+  const syncEventTargets = (): void => {
+    if (!eventStream)
+      return
+    const targets: WatchEventTarget[] = state.pullRequests
+      .filter(entry => open.has(keyOf(entry)))
+      .toSorted((a, b) => Number(b.progress._tag === 'Reviewing') - Number(a.progress._tag === 'Reviewing') || compareTurns(a, b))
+      .map(({ repository, number, url }) => ({ repository, number, url }))
+    eventStream.sync(targets)
+  }
+
   const stopped = new Promise<undefined>((resolve) => {
     signal.addEventListener('abort', () => {
       // The AI run costs money, so it ends first. Nothing here waits for GitHub.
+      eventStream?.close()
       running?.controller.abort()
       wake()
       resolve(undefined)
@@ -302,7 +328,16 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
       if (broken)
         throw broken.error
       // Ask GitHub before every start. A review must never begin on a commit that is already old.
-      for (const repository of state.repositories) {
+      const loopStarted = Date.now()
+      const fullPoll = firstCheck || dirtyRepositories.size === 0 || loopStarted >= nextFullPollAt
+      const repositoriesToCheck = fullPoll
+        ? state.repositories
+        : state.repositories.filter(repository => dirtyRepositories.has(repository.name))
+      if (fullPoll)
+        dirtyRepositories.clear()
+      else
+        repositoriesToCheck.forEach(repository => dirtyRepositories.delete(repository.name))
+      for (const repository of repositoriesToCheck) {
         if (!signal.aborted)
           await check(repository)
       }
@@ -312,13 +347,18 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
         onEvent?.({ _tag: 'FirstCheck', open: open.size })
       firstCheck = false
       const checked = Date.now()
+      nextFullPollAt = fullPoll ? checked + POLL_MS : Math.min(nextFullPollAt, checked + POLL_MS)
       shortenWaits(state, checked)
-      startNext(checked)
+      startNext(checked, fullPoll ? undefined : new Set(repositoriesToCheck.map(repository => repository.name)))
+      syncEventTargets()
       save(state)
       if (!running && until !== undefined && checked >= until)
         return { _tag: 'Ended' }
+      if (dirtyRepositories.size > 0)
+        continue
       const nextDue = [...state.pullRequests.map(dueAt), state.pause?.until].filter(due => due !== undefined && due > checked) as number[]
-      const pauseMs = Math.min(POLL_MS, ...nextDue.map(due => due - checked))
+      const pollWaitMs = Math.max(0, nextFullPollAt - checked)
+      const pauseMs = Math.min(POLL_MS, pollWaitMs, ...nextDue.map(due => due - checked))
       await rest(pauseMs)
       const sleptMs = Date.now() - checked - pauseMs
       if (sleptMs > ASLEEP_MS)
@@ -326,6 +366,7 @@ export async function runWatch({ state, save, poll, steps, until, signal, onEven
     }
   }
   finally {
+    eventStream?.close()
     running?.controller.abort()
     await running?.done
   }

@@ -3,6 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { isSensitiveCredentialPath } from '../src/credential-path.ts'
 import { createKeyFile, keyFileLines, readKeyFile } from '../src/watch/keys.ts'
 
 const SECRET = 'sk-proj-this-must-never-be-printed'
@@ -86,5 +87,10 @@ describe('the private key file of pulldemon watch', () => {
     expect(remote).toEqual(['PULLD_HTTP_BASE_URL=', 'PULLD_HTTP_API_KEY=', 'PULLD_HTTP_MODEL=big'])
     expect(keyFileLines('http', { PULLD_HTTP_BASE_URL: `https://models.example.com/v1?key=${SECRET}`, PULLD_HTTP_MODEL: 'big' })[0]).toBe('PULLD_HTTP_BASE_URL=')
     expect(keyFileLines('claude', { OPENAI_API_KEY: SECRET })).toEqual([])
+    expect(keyFileLines('opencode', { OPENROUTER_API_KEY: SECRET, PULLD_OPENCODE_MODEL: 'openai/gpt-5' })).toEqual(['OPENROUTER_API_KEY=', 'PULLD_OPENCODE_MODEL=openai/gpt-5'])
+  })
+
+  it('treats watch.env as a sensitive credential path', () => {
+    expect(isSensitiveCredentialPath('.config/pulld/watch.env')).toBe(true)
   })
 })
