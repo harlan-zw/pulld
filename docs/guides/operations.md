@@ -42,6 +42,7 @@ Use it to explain the delay. Keep any `previousBlocker` open.
 | Reason | Why the review stopped |
 | --- | --- |
 | `daily_budget` | The daily review limit ran out. |
+| `daily_share` | Pulldemon kept the remaining reviews for pull requests with fewer reviews. |
 | `paused` | Reviews were paused. |
 | `plan_limit` | The agent plan reached its limit. |
 | `daemon_busy` | The review machine was busy. |

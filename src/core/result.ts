@@ -14,10 +14,17 @@ export function rememberChecks(state: string | undefined): Pick<ReviewResult, 'c
   return state === 'passed' || state === 'failed' || state === 'running' ? { checks: state } : {}
 }
 
+export const DEFERRED_REASONS = {
+  spent: 'daily_budget',
+  kept: 'daily_share',
+  paused: 'paused',
+  limit: 'plan_limit',
+} as const
+
 export interface ReviewResult {
   result: ReviewResultName
   /** Only a deferred review can name the reason the machine put it off. */
-  deferredReason?: 'daily_budget' | 'paused' | 'plan_limit'
+  deferredReason?: (typeof DEFERRED_REASONS)[keyof typeof DEFERRED_REASONS]
   /** The review did not read the whole change. It is never `ready`. */
   partial?: true
   /** The commit of a partial review whose check failed. A plan limit must not turn that check grey. */
@@ -226,11 +233,10 @@ function parseResult(value: Record<string, unknown>): ReviewResult | undefined {
   if (!NAMES.has(value.result))
     return
   const previous = isRecord(value.previous) ? parseResult({ ...value.previous, previous: undefined }) : undefined
+  const deferredReason = value.result === 'deferred' ? Object.values(DEFERRED_REASONS).find(reason => reason === value.deferredReason) : undefined
   return {
     result: value.result as ReviewResultName,
-    ...(value.result === 'deferred' && (value.deferredReason === 'daily_budget' || value.deferredReason === 'paused' || value.deferredReason === 'plan_limit')
-      ? { deferredReason: value.deferredReason }
-      : {}),
+    ...(deferredReason ? { deferredReason } : {}),
     ...(value.requestWithoutFinding === true ? { requestWithoutFinding: true } : {}),
     ...(value.partial === true ? { partial: true } : {}),
     ...(/^[a-f\d]{40}$/i.test(String(value.failedCommit)) ? { failedCommit: String(value.failedCommit) } : {}),
