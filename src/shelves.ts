@@ -7,3 +7,8 @@ export type Shelf = typeof SHELVES[number]
 export function placeOf(shelf: Shelf): number {
   return SHELVES.indexOf(shelf) + 1
 }
+
+/** The last shelf of the shop. */
+export function lastShelf(): Shelf {
+  return SHELVES[SHELVES.length - 1]!
+}
