@@ -14,7 +14,7 @@ import type {
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
 import { renderNotReviewed, renderReviewLabel } from './core/render.ts'
-import { blocksMerge, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
+import { blocksMerge, DEFERRED_REASONS, formatProblemMarker, formatResultMarker, isFinished, readProblemMarker, readResultMarker, resultFromWords } from './core/result.ts'
 import { isUncheckedBlocker } from './core/settle.ts'
 import { formatActionCheckbox } from './interactive-controls.ts'
 import { isReviewBrand } from './license.ts'
@@ -1465,17 +1465,14 @@ export type WorkingReviewComment = AttributionFooterOptions & {
   retry?: ReviewRetry
 }
 
-const deferredReasons = {
-  spent: 'daily_budget',
-  paused: 'paused',
-  limit: 'plan_limit',
-} as const
+const deferredReasons: Partial<Record<WorkingStatus['state'], ReviewResult['deferredReason']>> = DEFERRED_REASONS
 
 /** Keep the last completed review markers until a new verdict replaces the temporary status. */
 export function renderWorkingStatusComment(input: WorkingReviewComment): string {
   const runUrl = sanitizeHttpsUrl(input.runUrl) ?? undefined
   const policyUrl = sanitizeHttpsUrl(input.policyUrl)
   const { result, ...status }: WorkingStatus = input.status ?? { result: 'reviewing', state: 'reviewing' }
+  const deferredReason = result === 'deferred' ? deferredReasons[status.state] : undefined
   return [
     formatOverviewMarker(input.prNumber),
     ...(input.retry ? [formatReviewRetryMarker(input.retry)] : []),
@@ -1484,9 +1481,7 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
     formatResultMarker({
       result,
       problems: [],
-      ...(result === 'deferred' && (status.state === 'spent' || status.state === 'paused' || status.state === 'limit')
-        ? { deferredReason: deferredReasons[status.state] }
-        : {}),
+      ...(deferredReason ? { deferredReason } : {}),
       ...(status.state === 'declined' && input.headSha ? { skippedCommit: input.headSha, ...(status.skippedFor ? { skippedFor: status.skippedFor } : {}) } : {}),
       ...(runUrl ? { runUrl } : {}),
       ...(input.previousReview ? { previous: input.previousReview } : {}),

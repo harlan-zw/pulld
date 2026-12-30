@@ -27,6 +27,7 @@ const ready = comment('ready', 4)
 describe('why a review could not finish', () => {
   it.each([
     ['spent', 'deferred', 'deferred', 'daily_budget'],
+    ['kept', 'deferred', 'deferred', 'daily_share'],
     ['paused', 'deferred', 'deferred', 'paused'],
     ['limit', 'deferred', 'deferred', 'plan_limit'],
     ['busy', 'deferred', 'deferred', 'deferred'],
