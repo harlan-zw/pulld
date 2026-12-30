@@ -6,3 +6,8 @@ export const CLOSES = 17
 export function isOpen(hour: number): boolean {
   return hour >= OPENS && hour < CLOSES
 }
+
+/** How many hours the shop is open each day. */
+export function hoursOpen(): number {
+  return CLOSES - OPENS
+}
