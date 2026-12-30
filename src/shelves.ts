@@ -12,3 +12,8 @@ export function placeOf(shelf: Shelf): number {
 export function lastShelf(): Shelf {
   return SHELVES[SHELVES.length - 1]!
 }
+
+/** How many shelves the shop has. */
+export function countShelves(): number {
+  return SHELVES.length
+}
